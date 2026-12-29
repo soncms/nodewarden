@@ -4,6 +4,10 @@ type WorkerRequest =
   | { id: number; kind: 'vault-core'; payload: DecryptVaultCoreArgs }
   | { id: number; kind: 'sends'; payload: DecryptSendsArgs };
 
+// A deserialization failure has no job id. Tell the owner to settle all jobs
+// on this instance so its existing main-thread fallback can take over.
+self.addEventListener('messageerror', () => self.postMessage({ unreadable: true }));
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const request = event.data;
   try {

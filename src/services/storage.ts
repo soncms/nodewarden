@@ -8,14 +8,17 @@ import {
   setRegistered as saveRegisteredFlag,
 } from './storage-config-repo';
 import {
+  clearDeviceSessions,
   createFirstUser as createFirstStoredUser,
-  createUser as createStoredUser,
+  createInvitedUser as createStoredInvitedUser,
   deleteUserById as deleteStoredUserById,
   getAllUsers as listStoredUsers,
   getUser as findStoredUserByEmail,
   getUserById as findStoredUserById,
   getUserCount as countStoredUsers,
-  saveUser as saveStoredUser,
+  updateAccount as updateStoredAccount,
+  type TwoFactorChange,
+  updateTwoFactor as updateStoredTwoFactor,
   setUserKeyId as setStoredUserKeyId,
   upgradePasswordVerifier as upgradeStoredPasswordVerifier,
 } from './storage-user-repo';
@@ -102,7 +105,7 @@ import {
   deleteDevice as deleteStoredDevice,
   deleteDevicesByUserId as deleteStoredDevicesByUserId,
   clearDevicePushToken as clearStoredDevicePushToken,
-  clearDeviceKeys as clearStoredDeviceKeys,
+  revokeDeviceTrust as revokeStoredDeviceTrust,
   deleteTrustedTwoFactorTokensByDevice as deleteStoredTrustedTokensByDevice,
   deleteTrustedTwoFactorTokensByUserId as deleteStoredTrustedTokensByUserId,
   getDevice as findStoredDevice,
@@ -166,7 +169,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-11-04-user-key-id';
+export const STORAGE_SCHEMA_VERSION = '2026-12-30-expiry-indexes';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays'] as const;
 
 // D1-backed storage.
@@ -177,7 +180,7 @@ const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', '
 
 export class StorageService {
   private static attachmentTokenTableReady = false;
-  private static schemaVerified = false;
+  private static schemaVerified = new WeakSet<D1Database>();
   private static lastRefreshTokenCleanupAt = 0;
   private static lastAttachmentTokenCleanupAt = 0;
   private static lastTotpReplayCleanupAt = 0;
@@ -245,7 +248,7 @@ export class StorageService {
   // - Execute idempotent schema SQL on first request in each isolate.
   // - Keep statements idempotent so updates are safe.
   async initializeDatabase(): Promise<void> {
-    if (StorageService.schemaVerified) return;
+    if (StorageService.schemaVerified.has(this.db)) return;
 
     const tablePlaceholders = REQUIRED_SCHEMA_TABLES.map(() => '?').join(', ');
     const initializationResults = await this.db.batch([
@@ -268,7 +271,7 @@ export class StorageService {
       await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
     }
 
-    StorageService.schemaVerified = true;
+    StorageService.schemaVerified.add(this.db);
   }
 
   // --- Config / setup ---
@@ -307,12 +310,20 @@ export class StorageService {
     return listStoredUsers(this.db);
   }
 
-  async saveUser(user: User): Promise<void> {
-    await saveStoredUser(this.db, this.safeBind.bind(this), user);
+  async clearDeviceSessions(before: User, after: User) {
+    return clearDeviceSessions(this.db, before, after);
   }
 
-  async createUser(user: User): Promise<void> {
-    await createStoredUser(this.db, this.safeBind.bind(this), user);
+  async updateTwoFactor(before: User, after: User, change: TwoFactorChange): Promise<boolean> {
+    return updateStoredTwoFactor(this.db, this.safeBind.bind(this), before, after, change);
+  }
+
+  async updateAccount(before: User, after: User, revokeWithNewStamp = false): Promise<boolean> {
+    return updateStoredAccount(this.db, before, after, revokeWithNewStamp);
+  }
+
+  async createInvitedUser(user: User, code: string): Promise<boolean> {
+    return createStoredInvitedUser(this.db, this.safeBind.bind(this), user, code);
   }
 
   async upgradePasswordVerifier(userId: string, expectedVerifier: string, securityStamp: string, newVerifier: string): Promise<boolean> {
@@ -441,10 +452,11 @@ export class StorageService {
   async updateAccountPasskeyCounter(
     userId: string,
     credentialId: string,
+    purpose: AccountPasskeyCredential['purpose'],
     counter: number,
     updatedAt: string = new Date().toISOString()
-  ): Promise<void> {
-    await updateStoredAccountPasskeyCounter(this.db, userId, credentialId, counter, updatedAt);
+  ): Promise<boolean> {
+    return updateStoredAccountPasskeyCounter(this.db, userId, credentialId, purpose, counter, updatedAt);
   }
 
   async updateAccountPasskeyEncryption(
@@ -568,7 +580,6 @@ export class StorageService {
       this.db,
       userId,
       ids,
-      this.sqlChunkSize.bind(this),
       this.updateRevisionDate.bind(this)
     );
   }
@@ -639,8 +650,7 @@ export class StorageService {
 
   async updateCipherRevisionDate(cipherId: string): Promise<{ userId: string; revisionDate: string } | null> {
     return updateStoredCipherRevisionDate(
-      this.getCipher.bind(this),
-      this.saveCipher.bind(this),
+      this.db,
       this.updateRevisionDate.bind(this),
       cipherId
     );
@@ -680,7 +690,6 @@ export class StorageService {
       this.db,
       this.refreshTokenKey.bind(this),
       this.maybeCleanupExpiredRefreshTokens.bind(this),
-      this.deleteRefreshToken.bind(this),
       token
     );
   }
@@ -784,7 +793,7 @@ export class StorageService {
   }
 
   async isKnownDeviceByEmail(email: string, deviceIdentifier: string): Promise<boolean> {
-    return getKnownStoredDeviceByEmail(this.getUser.bind(this), this.isKnownDevice.bind(this), email, deviceIdentifier);
+    return getKnownStoredDeviceByEmail(this.db, email, deviceIdentifier);
   }
 
   async getDevicesByUserId(userId: string): Promise<Device[]> {
@@ -840,8 +849,8 @@ export class StorageService {
     return getUserHasPushDevice(this.db, userId);
   }
 
-  async clearDeviceKeys(userId: string, deviceIdentifiers: string[]): Promise<number> {
-    return clearStoredDeviceKeys(this.db, userId, deviceIdentifiers);
+  async revokeDeviceTrust(userId: string, deviceIdentifiers: string[]): Promise<number> {
+    return revokeStoredDeviceTrust(this.db, userId, deviceIdentifiers, this.sqlChunkSize(2));
   }
 
   async deleteDevice(userId: string, deviceIdentifier: string): Promise<boolean> {
@@ -887,8 +896,8 @@ export class StorageService {
     return updateStoredAuthRequestResponse(this.db, id, userId, update);
   }
 
-  async markAuthRequestAuthenticated(id: string): Promise<boolean> {
-    return markStoredAuthRequestAuthenticated(this.db, id);
+  async markAuthRequestAuthenticated(id: string, userId: string): Promise<boolean> {
+    return markStoredAuthRequestAuthenticated(this.db, id, userId);
   }
 
   async pruneExpiredAuthRequests(): Promise<number> {

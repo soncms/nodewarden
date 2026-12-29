@@ -83,6 +83,32 @@ export async function putBlobObject(
   throw new Error('Attachment storage is not configured');
 }
 
+/** Create the bytes for an existing upload reservation. Restores intentionally
+ * use putBlobObject instead, because replacing an object is valid there. */
+export async function createUploadBlob(
+  env: Env, key: string, body: ReadableStream, options: PutBlobOptions,
+): Promise<boolean> {
+  if (hasR2Storage(env)) {
+    const object = await env.ATTACHMENTS.put(key, body, {
+      onlyIf: new Headers({ 'If-None-Match': '*' }),
+      httpMetadata: { contentType: options.contentType || DEFAULT_CONTENT_TYPE },
+      customMetadata: options.customMetadata,
+    });
+    return object !== null;
+  }
+  if (hasKvStorage(env)) {
+    // Workers KV has no conditional put; preserve the best-effort duplicate
+    // check without materializing the old file (up to 25 MiB) in Worker memory.
+    const existing = await env.ATTACHMENTS_KV.get(key, 'stream');
+    if (existing) {
+      await existing.cancel();
+      return false;
+    }
+  }
+  await putBlobObject(env, key, body, options);
+  return true;
+}
+
 export async function getBlobObject(env: Env, key: string): Promise<BlobObject | null> {
   if (hasR2Storage(env)) {
     const object = await env.ATTACHMENTS.get(key);

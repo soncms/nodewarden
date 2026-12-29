@@ -53,10 +53,10 @@ function mpint(value: Uint8Array): Uint8Array {
   return sshString(bytes);
 }
 
-function openSshPrivateKey(publicBlob: Uint8Array, fields: Uint8Array[]): string {
+function openSshPrivateKey(publicBlob: Uint8Array, fields: Uint8Array[], comment: string): string {
   const check = new Uint32Array(1);
   crypto.getRandomValues(check);
-  let privateBlock = concat(uint32(check[0]), uint32(check[0]), ...fields, sshString(''));
+  let privateBlock = concat(uint32(check[0]), uint32(check[0]), ...fields, sshString(comment));
   const paddingLength = 8 - (privateBlock.length % 8);
   privateBlock = concat(privateBlock, Uint8Array.from({ length: paddingLength }, (_, index) => index + 1));
   const envelope = concat(
@@ -96,7 +96,7 @@ async function generateEd25519(comment: string): Promise<GeneratedSshKey> {
     sshString('ssh-ed25519'),
     sshString(publicBytes),
     sshString(concat(seed, publicBytes)),
-  ]);
+  ], comment);
   return {
     type: 'ED25519',
     bits: 256,
@@ -124,7 +124,7 @@ async function generateRsa(length: SshKeyOptions['rsaLength'], comment: string):
   const privateKey = openSshPrivateKey(publicBlob, [
     sshString('ssh-rsa'),
     mpint(n), mpint(e), mpint(d), mpint(qi), mpint(p), mpint(q),
-  ]);
+  ], comment);
   return {
     type: 'RSA',
     bits: length,

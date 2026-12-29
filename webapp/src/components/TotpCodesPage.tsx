@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Clipboard, Globe } from 'lucide-preact';
 import { copyTextToClipboard as copyTextWithFeedback } from '@/lib/clipboard';
-import { calcTotpNow, type TotpCodeResult } from '@/lib/crypto';
+import type { TotpCodeResult } from '@/lib/crypto';
+import { createTotpClock } from '@/lib/totp-clock';
 import { t } from '@/lib/i18n';
 import type { Cipher } from '@/lib/types';
 import LoadingState from '@/components/LoadingState';
@@ -110,31 +111,32 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
       return;
     }
     let stopped = false;
-    let activeRun = 0;
+    let running = false;
+    const clocks = totpItems.map((cipher) => ({ id: cipher.id, readCode: createTotpClock(cipher.login!.decTotp!) }));
     let timer = 0;
 
     const refreshCodes = async () => {
-      const runId = ++activeRun;
+      const now = Date.now();
       const nextCodes: Record<string, TotpCodeResult | null> = {};
-      for (let start = 0; start < totpItems.length; start += TOTP_REFRESH_BATCH_SIZE) {
-        if (stopped || runId !== activeRun) return;
-        const batch = totpItems.slice(start, start + TOTP_REFRESH_BATCH_SIZE);
+      for (let start = 0; start < clocks.length; start += TOTP_REFRESH_BATCH_SIZE) {
+        if (stopped) return;
+        const batch = clocks.slice(start, start + TOTP_REFRESH_BATCH_SIZE);
         const entries = await Promise.all(
-          batch.map(async (cipher) => {
+          batch.map(async ({ id, readCode }) => {
             try {
-              const next = await calcTotpNow(cipher.login?.decTotp || '');
-              return [cipher.id, next] as const;
+              const next = await readCode(now);
+              return [id, next] as const;
             } catch {
-              return [cipher.id, null] as const;
+              return [id, null] as const;
             }
           })
         );
         for (const [id, code] of entries) nextCodes[id] = code;
-        if (start + TOTP_REFRESH_BATCH_SIZE < totpItems.length) {
+        if (start + TOTP_REFRESH_BATCH_SIZE < clocks.length) {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         }
       }
-      if (stopped || runId !== activeRun) return;
+      if (stopped) return;
       setTotpCodes((prev) => {
         let changed = false;
         const next: Record<string, TotpCodeResult | null> = { ...prev };
@@ -158,7 +160,9 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
     };
 
     const tick = () => {
-      void refreshCodes();
+      if (running) return;
+      running = true;
+      void refreshCodes().finally(() => { running = false; });
     };
 
     tick();

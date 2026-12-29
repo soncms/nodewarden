@@ -1,3 +1,4 @@
+import { MAX_BACKUP_ARCHIVE_BYTES, readBackupAttachmentManifest } from './backup-archive';
 import {
   BackupDestinationRecord,
   BackupDestinationType,
@@ -34,6 +35,34 @@ export interface RemoteBackupFile {
   bytes: Uint8Array;
 }
 
+export class RemoteBackupNotFoundError extends Error {}
+export class RemoteBackupTooLargeError extends Error {}
+
+// A Content-Length may be absent or inaccurate. Check every chunk before
+// retaining it, and cancel the provider stream on all early exits.
+async function consumeRemoteFile(response: Response, maxBytes: number, consume: (chunk: Uint8Array, offset: number) => void): Promise<number> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('Invalid remote backup byte limit');
+  const reader = response.body?.getReader();
+  const tooLarge = () => new RemoteBackupTooLargeError('Remote backup file exceeds the current byte limit');
+  try {
+    if (Number(response.headers.get('content-length')) > maxBytes) throw tooLarge();
+    let count = 0;
+    if (!reader) return 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return count;
+      if (value.byteLength > maxBytes - count) throw tooLarge();
+      consume(value, count);
+      count += value.byteLength;
+    }
+  } catch (error) {
+    await reader?.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader?.releaseLock();
+  }
+}
+
 export interface RemoteBackupFileStat {
   provider: BackupDestinationType;
   remotePath: string;
@@ -45,8 +74,10 @@ export interface RemoteBackupFilePutOptions {
   contentType?: string;
 }
 
-function isBackupArchiveName(name: string): boolean {
-  return /\.zip$/i.test(String(name || '').trim());
+// Retention owns only filenames produced by this service, including the older
+// checksum-less format. A destination folder may contain unrelated ZIP files.
+function isManagedBackupArchiveName(name: string): boolean {
+  return /^nodewarden_backup_\d{8}_\d{6}(?:_[0-9a-f]{5})?\.zip$/.test(name);
 }
 
 function encodePathSegments(path: string): string {
@@ -231,6 +262,12 @@ function ensureDestinationConfigReady(destination: BackupDestinationRecord): voi
   }
 }
 
+// Credentials and backup contents are scoped to the configured endpoint.
+// Never replay an authenticated request at a redirect target.
+function fetchDestination(url: string | URL, init: RequestInit): Promise<Response> {
+  return fetch(url, { ...init, redirect: 'manual' });
+}
+
 function buildWebDavUrl(baseUrl: string, relativePath: string): string {
   const trimmedBase = baseUrl.replace(/\/+$/, '');
   const normalized = normalizeRelativePath(relativePath);
@@ -246,8 +283,8 @@ async function ensureWebDavDirectory(baseUrl: string, directoryPath: string, aut
   let current = '';
   for (const segment of segments) {
     current = buildJoinedPath(current, segment);
-    const url = buildWebDavUrl(baseUrl, current);
-    const response = await fetch(url, {
+    const url = buildWebDavUrl(baseUrl, current) + '/';
+    const response = await fetchDestination(url, {
       method: 'MKCOL',
       headers: {
         Authorization: authHeader,
@@ -269,8 +306,8 @@ async function ensureWebDavDirectoryCached(
   for (const segment of segments) {
     current = buildJoinedPath(current, segment);
     if (ensuredDirectories.has(current)) continue;
-    const url = buildWebDavUrl(baseUrl, current);
-    const response = await fetch(url, {
+    const url = buildWebDavUrl(baseUrl, current) + '/';
+    const response = await fetchDestination(url, {
       method: 'MKCOL',
       headers: {
         Authorization: authHeader,
@@ -303,7 +340,7 @@ async function putToWebDav(
     }
   }
 
-  const response = await fetch(buildWebDavUrl(config.baseUrl, remoteFilePath), {
+  const response = await fetchDestination(buildWebDavUrl(config.baseUrl, remoteFilePath), {
     method: 'PUT',
     headers: {
       Authorization: authHeader,
@@ -329,18 +366,19 @@ async function uploadToWebDav(config: WebDavBackupDestination, archive: Uint8Arr
 function parseWebDavResponsePath(baseUrl: string, href: string): string {
   const base = new URL(baseUrl);
   const target = new URL(href, base);
+  if (target.origin !== base.origin) return '';
   const basePath = trimSlashes(decodeURIComponent(base.pathname));
   const entryPath = trimSlashes(decodeURIComponent(target.pathname));
   if (!basePath) return entryPath;
   if (entryPath === basePath) return '';
-  return entryPath.startsWith(`${basePath}/`) ? entryPath.slice(basePath.length + 1) : entryPath;
+  return entryPath.startsWith(`${basePath}/`) ? entryPath.slice(basePath.length + 1) : '';
 }
 
 async function listWebDavEntries(config: WebDavBackupDestination, relativePath: string): Promise<RemoteBackupListResult> {
   const currentPath = normalizeRelativePath(relativePath);
   const targetFullPath = webDavFullPath(config, currentPath);
   const authHeader = toBasicAuthHeader(config.username, config.password);
-  const response = await fetch(buildWebDavUrl(config.baseUrl, targetFullPath), {
+  const response = await fetchDestination(buildWebDavUrl(config.baseUrl, targetFullPath) + '/', {
     method: 'PROPFIND',
     headers: {
       Authorization: authHeader,
@@ -401,35 +439,30 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
   };
 }
 
-async function downloadFromWebDav(config: WebDavBackupDestination, relativePath: string): Promise<RemoteBackupFile> {
+async function downloadFromWebDav(config: WebDavBackupDestination, relativePath: string): Promise<Response> {
   const normalized = normalizeRelativePath(relativePath);
   if (!normalized || normalized.endsWith('/')) {
     throw new Error('Please select a backup file');
   }
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, normalized);
-  const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchDestination(buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'GET',
     headers: {
       Authorization: authHeader,
     },
   });
+  if (response.status === 404) throw new RemoteBackupNotFoundError('Remote backup file not found');
   if (!response.ok) {
     throw new Error(`WebDAV download failed: ${response.status}`);
   }
-  return {
-    provider: 'webdav',
-    remotePath: normalized,
-    fileName: basename(normalized) || 'backup.zip',
-    contentType: String(response.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip',
-    bytes: new Uint8Array(await response.arrayBuffer()),
-  };
+  return response;
 }
 
 async function deleteFromWebDav(config: WebDavBackupDestination, relativePath: string): Promise<void> {
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, relativePath);
-  const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchDestination(buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'DELETE',
     headers: {
       Authorization: authHeader,
@@ -447,7 +480,7 @@ async function existsInWebDav(config: WebDavBackupDestination, relativePath: str
 async function statWebDavFile(config: WebDavBackupDestination, relativePath: string): Promise<RemoteBackupFileStat | null> {
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, relativePath);
-  const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchDestination(buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'HEAD',
     headers: {
       Authorization: authHeader,
@@ -519,7 +552,7 @@ async function signedS3Request(
     config.region || 'auto'
   );
 
-  return fetch(url, {
+  return fetchDestination(url, {
     method,
     headers: {
       Authorization: authorization,
@@ -561,6 +594,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
   const rootPrefix = trimSlashes(config.rootPath);
   const items: RemoteBackupItem[] = [];
   let continuationToken = '';
+  const seenTokens = new Set<string>();
 
   do {
     const url = s3BucketBaseUrl(config);
@@ -619,6 +653,10 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
     }
 
     continuationToken = extractXmlFirst(xml, 'NextContinuationToken') || '';
+    if ((!continuationToken && extractXmlFirst(xml, 'IsTruncated') === 'true') || (continuationToken && seenTokens.has(continuationToken))) {
+      throw new Error('Incomplete S3 backup listing');
+    }
+    if (continuationToken) seenTokens.add(continuationToken);
   } while (continuationToken);
 
   const deduped = new Map<string, RemoteBackupItem>();
@@ -632,7 +670,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
   };
 }
 
-async function downloadFromS3(config: S3BackupDestination, relativePath: string): Promise<RemoteBackupFile> {
+async function downloadFromS3(config: S3BackupDestination, relativePath: string): Promise<Response> {
   const normalized = normalizeRelativePath(relativePath);
   if (!normalized || normalized.endsWith('/')) {
     throw new Error('Please select a backup file');
@@ -640,16 +678,11 @@ async function downloadFromS3(config: S3BackupDestination, relativePath: string)
   const objectKey = normalizeS3ObjectKey(config, normalized);
   const url = s3ObjectUrl(config, objectKey);
   const response = await signedS3Request(config, 'GET', url);
+  if (response.status === 404) throw new RemoteBackupNotFoundError('Remote backup file not found');
   if (!response.ok) {
     throw new Error(`S3 download failed: ${response.status}`);
   }
-  return {
-    provider: 's3',
-    remotePath: normalized,
-    fileName: basename(normalized) || 'backup.zip',
-    contentType: String(response.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip',
-    bytes: new Uint8Array(await response.arrayBuffer()),
-  };
+  return response;
 }
 
 async function deleteFromS3(config: S3BackupDestination, relativePath: string): Promise<void> {
@@ -688,7 +721,7 @@ interface ConfiguredDestinationAdapter {
   upload: (config: WebDavBackupDestination | S3BackupDestination, archive: Uint8Array, fileName: string) => Promise<BackupUploadResult>;
   putFile: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string, bytes: Uint8Array, options?: RemoteBackupFilePutOptions) => Promise<void>;
   list: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<RemoteBackupListResult>;
-  download: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<RemoteBackupFile>;
+  download: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<Response>;
   deleteFile: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<void>;
   exists: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<boolean>;
   stat: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<RemoteBackupFileStat | null>;
@@ -699,7 +732,8 @@ export interface RemoteBackupTransferSession {
   uploadArchive(archive: Uint8Array, fileName: string): Promise<BackupUploadResult>;
   putFile(relativePath: string, bytes: Uint8Array, options?: RemoteBackupFilePutOptions): Promise<void>;
   list(relativePath: string): Promise<RemoteBackupListResult>;
-  download(relativePath: string): Promise<RemoteBackupFile>;
+  download(relativePath: string, maxBytes?: number): Promise<RemoteBackupFile>;
+  verifyFile(relativePath: string, expected: Uint8Array): Promise<void>;
   deleteFile(relativePath: string): Promise<void>;
   exists(relativePath: string): Promise<boolean>;
   stat(relativePath: string): Promise<RemoteBackupFileStat | null>;
@@ -740,7 +774,21 @@ function resolveConfiguredDestinationAdapter(
   throw new Error('Unsupported backup destination type');
 }
 
-export function createRemoteBackupTransferSession(destination: BackupDestinationRecord): RemoteBackupTransferSession {
+export type AttachmentCheck = { blobName: string; sizeBytes: number };
+
+export async function verifyRemoteAttachments(destination: BackupDestinationRecord, refs: AttachmentCheck[]): Promise<void> {
+  const adapter = resolveConfiguredDestinationAdapter(destination);
+  for (const { blobName, sizeBytes } of refs) {
+    const response = await adapter.download(adapter.config, `attachments/${blobName}`);
+    const size = await consumeRemoteFile(response, sizeBytes, () => {});
+    if (size !== sizeBytes) throw new Error('Remote backup attachment size mismatch');
+  }
+}
+
+export function createRemoteBackupTransferSession(
+  destination: BackupDestinationRecord,
+  verifyAttachments = (refs: AttachmentCheck[]) => verifyRemoteAttachments(destination, refs),
+): RemoteBackupTransferSession {
   const adapter = resolveConfiguredDestinationAdapter(destination);
   const ensuredDirectories = adapter.provider === 'webdav' ? new Set<string>() : null;
 
@@ -756,6 +804,9 @@ export function createRemoteBackupTransferSession(destination: BackupDestination
   return {
     provider: adapter.provider,
     uploadArchive: async (archive: Uint8Array, fileName: string) => {
+      // The incremental index only tells us which uploads to skip. Count the
+      // actual bytes for every reference before making the new ZIP visible.
+      await verifyAttachments(readBackupAttachmentManifest(archive));
       await putFile(fileName, archive, { contentType: 'application/zip' });
       return {
         provider: adapter.provider,
@@ -766,7 +817,46 @@ export function createRemoteBackupTransferSession(destination: BackupDestination
     },
     putFile,
     list: async (relativePath: string) => adapter.list(adapter.config, relativePath),
-    download: async (relativePath: string) => adapter.download(adapter.config, relativePath),
+    download: async (relativePath: string, maxBytes = MAX_BACKUP_ARCHIVE_BYTES) => {
+      const remotePath = normalizeRelativePath(relativePath);
+      const response = await adapter.download(adapter.config, remotePath);
+      const declared = Number(response.headers.get('content-length'));
+      let exact: Uint8Array | undefined;
+      const chunks: Uint8Array[] = [];
+      const size = await consumeRemoteFile(response, maxBytes, (chunk, offset) => {
+        if (!chunk.byteLength) return;
+        // Most object stores supply an accurate length. Fill a single buffer
+        // directly rather than retaining all chunks plus a second archive copy.
+        if (!offset && Number.isSafeInteger(declared) && declared > 0 && declared <= maxBytes) {
+          exact = new Uint8Array(declared);
+        }
+        if (exact && offset + chunk.byteLength <= exact.byteLength) {
+          exact.set(chunk, offset);
+        } else {
+          if (exact && offset) chunks.push(exact.subarray(0, offset));
+          exact = undefined;
+          chunks.push(chunk);
+        }
+      });
+      let bytes: Uint8Array;
+      if (exact) bytes = exact.subarray(0, size);
+      else if (chunks.length === 1) bytes = chunks[0];
+      else {
+        bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      }
+      return { provider: adapter.provider, remotePath, fileName: basename(remotePath),
+        contentType: response.headers.get('content-type') || 'application/zip', bytes };
+    },
+    verifyFile: async (relativePath, expected) => {
+      const response = await adapter.download(adapter.config, normalizeRelativePath(relativePath));
+      const mismatch = () => new Error('Remote backup ZIP verification failed');
+      const size = await consumeRemoteFile(response, expected.byteLength, (chunk, offset) => {
+        for (let i = 0; i < chunk.length; i++) if (chunk[i] !== expected[offset + i]) throw mismatch();
+      });
+      if (size !== expected.byteLength) throw mismatch();
+    },
     deleteFile: async (relativePath: string) => adapter.deleteFile(adapter.config, normalizeRelativePath(relativePath)),
     exists: async (relativePath: string) => adapter.exists(adapter.config, normalizeRelativePath(relativePath)),
     stat: async (relativePath: string) => adapter.stat(adapter.config, normalizeRelativePath(relativePath)),
@@ -785,8 +875,8 @@ export async function listRemoteBackupEntries(destination: BackupDestinationReco
   return createRemoteBackupTransferSession(destination).list(relativePath);
 }
 
-export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string): Promise<RemoteBackupFile> {
-  return createRemoteBackupTransferSession(destination).download(relativePath);
+export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, maxBytes = MAX_BACKUP_ARCHIVE_BYTES): Promise<RemoteBackupFile> {
+  return createRemoteBackupTransferSession(destination).download(relativePath, maxBytes);
 }
 
 export async function deleteRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string): Promise<void> {
@@ -827,11 +917,17 @@ export async function pruneRemoteBackupArchives(
   preferredFileName?: string
 ): Promise<number> {
   if (retentionCount === null) return 0;
+  if (!Number.isSafeInteger(retentionCount) || retentionCount < 1) throw new Error('Invalid backup retention count');
   const adapter = resolveConfiguredDestinationAdapter(destination);
   const listing = await adapter.list(adapter.config, '');
-  const backupFiles = listing.items
-    .filter((item) => !item.isDirectory && isBackupArchiveName(item.name))
-    .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName));
+  const uniqueFiles = new Map<string, RemoteBackupItem>();
+  for (const item of listing.items) {
+    if (!item.isDirectory && item.path === item.name && isManagedBackupArchiveName(item.name)) uniqueFiles.set(item.path, item);
+  }
+  // A stale listing must never delete a known good archive to make room for
+  // an upload that the provider cannot even enumerate yet.
+  if (preferredFileName && !uniqueFiles.has(preferredFileName)) return 0;
+  const backupFiles = [...uniqueFiles.values()].sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName));
   if (backupFiles.length <= retentionCount) return 0;
   for (const item of backupFiles.slice(retentionCount)) {
     await adapter.deleteFile(adapter.config, item.path);

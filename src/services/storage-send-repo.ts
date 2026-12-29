@@ -1,3 +1,4 @@
+import { ADVANCE_UPDATED_AT_SQL } from './storage-revision-repo';
 import type { Send } from '../types';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
@@ -58,7 +59,9 @@ export async function saveSend(db: D1Database, safeBind: SafeBind, send: Send): 
     'ON CONFLICT(id) DO UPDATE SET ' +
     'type=excluded.type, name=excluded.name, notes=excluded.notes, data=excluded.data, key=excluded.key, ' +
     'password_hash=excluded.password_hash, password_salt=excluded.password_salt, password_iterations=excluded.password_iterations, auth_type=excluded.auth_type, emails=excluded.emails, ' +
-    'max_access_count=excluded.max_access_count, access_count=excluded.access_count, disabled=excluded.disabled, hide_email=excluded.hide_email, ' +
+    // Public reads increment access_count independently; an owner edit must
+    // never replace it with the value captured before the edit began.
+    'max_access_count=excluded.max_access_count, disabled=excluded.disabled, hide_email=excluded.hide_email, ' +
     'updated_at=excluded.updated_at, expiration_date=excluded.expiration_date, deletion_date=excluded.deletion_date ' +
     'WHERE user_id=excluded.user_id'
   );
@@ -88,11 +91,25 @@ export async function saveSend(db: D1Database, safeBind: SafeBind, send: Send): 
   ).run();
 }
 
+// Only creation may insert. Edits cannot resurrect a deleted Send or replace
+// a concurrent owner's changes; the public access counter remains DB-owned.
+export async function updateOwnedSend(db: D1Database, send: Send, previousRevision: string): Promise<boolean> {
+  const result = await db.prepare(
+    `UPDATE sends SET name=?, notes=?, data=?, key=?, password_hash=?, password_salt=?,
+       password_iterations=?, auth_type=?, emails=?, max_access_count=?, disabled=?, hide_email=?,
+       updated_at=?, expiration_date=?, deletion_date=? WHERE id=? AND user_id=? AND updated_at=?`
+  ).bind(send.name, send.notes, send.data, send.key, send.passwordHash, send.passwordSalt,
+    send.passwordIterations, send.authType, send.emails, send.maxAccessCount, Number(send.disabled),
+    send.hideEmail == null ? null : Number(send.hideEmail), send.updatedAt, send.expirationDate, send.deletionDate,
+    send.id, send.userId, previousRevision).run();
+  return result.meta.changes === 1;
+}
+
 export async function incrementSendAccessCount(db: D1Database, sendId: string): Promise<boolean> {
   const now = new Date().toISOString();
   const result = await db
     .prepare(
-      'UPDATE sends SET access_count = access_count + 1, updated_at = ? ' +
+      `UPDATE sends SET access_count = access_count + 1, updated_at = ${ADVANCE_UPDATED_AT_SQL} ` +
       'WHERE id = ? ' +
       'AND disabled = 0 ' +
       'AND (max_access_count IS NULL OR access_count < max_access_count) ' +

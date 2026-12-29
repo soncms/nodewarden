@@ -118,7 +118,8 @@ export function auditRequestMetadata(request: Request): Record<string, unknown> 
   const url = new URL(request.url);
   return {
     method: request.method,
-    path: url.pathname,
+    // Invite codes are bearer credentials embedded in the path itself.
+    path: url.pathname.replace(/^(\/api\/admin\/invites\/)[^/]+(\/?)$/i, '$1[redacted]$2'),
     ip: request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || null,
     userAgent: request.headers.get('User-Agent') || null,
   };

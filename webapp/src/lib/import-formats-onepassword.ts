@@ -15,6 +15,7 @@ import {
   setLoginUris,
   txt,
   val,
+  credentialVal,
 } from '@/lib/import-format-shared';
 
 function onePasswordTypeHints(typeName: string): 1 | 2 | 3 | 4 {
@@ -57,23 +58,23 @@ function isOnePasswordPasswordField(property: string): boolean {
 
 function readOnePasswordFieldValue(rawValue: unknown): { value: string; kind: string; raw: unknown } {
   if (!rawValue || typeof rawValue !== 'object' || Array.isArray(rawValue)) {
-    return { value: txt(rawValue), kind: '', raw: rawValue };
+    return { value: credentialVal(rawValue) ?? '', kind: '', raw: rawValue };
   }
 
   const obj = rawValue as Record<string, unknown>;
   const keys = Object.keys(obj);
-  const kind = keys.find((key) => obj[key] !== null && obj[key] !== undefined && txt(obj[key]) !== '') || keys[0] || '';
+  const kind = keys.find((key) => obj[key] !== null && obj[key] !== undefined && credentialVal(obj[key]) !== null) || keys[0] || '';
   const raw = kind ? obj[kind] : undefined;
   if (kind === 'date') {
     const iso = parseEpochMaybe(raw);
     return { value: iso ? new Date(iso).toUTCString() : txt(raw), kind, raw };
   }
-  if (kind === 'monthYear') return { value: txt(raw), kind, raw };
+  if (kind === 'monthYear') return { value: credentialVal(raw) ?? '', kind, raw };
   if (kind === 'email' && raw && typeof raw === 'object') {
     return { value: txt((raw as Record<string, unknown>).email_address), kind, raw };
   }
   if (kind === 'address' || kind === 'sshKey') return { value: '', kind, raw };
-  return { value: txt(raw), kind, raw };
+  return { value: credentialVal(raw) ?? '', kind, raw };
 }
 
 export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImportPayload {
@@ -124,17 +125,17 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
 
     let altUsername: string | null = null;
     for (const property of Object.keys(row)) {
-      const rawVal = txt(row[property]);
+      const rawVal = credentialVal(row[property]) ?? '';
       if (!rawVal) continue;
       const lower = property.toLowerCase();
 
       if (Number(cipher.type) === 1) {
         const login = cipher.login as Record<string, unknown>;
-        if (!txt(login.username) && isOnePasswordUsernameField(lower)) {
+        if (!credentialVal(login.username) && isOnePasswordUsernameField(lower)) {
           login.username = rawVal;
           continue;
         }
-        if (!txt(login.password) && isOnePasswordPasswordField(lower)) {
+        if (!credentialVal(login.password) && isOnePasswordPasswordField(lower)) {
           login.password = rawVal;
           continue;
         }
@@ -228,7 +229,7 @@ function parseOnePasswordFieldsIntoCipher(
 ): void {
   for (const field of fields || []) {
     const raw = field?.[valueKey];
-    if (raw === null || raw === undefined || txt(raw) === '') continue;
+    if (credentialVal(raw) === null) continue;
     const designation = txt(field?.[designationKey]).toLowerCase();
     const k = txt(field?.k).toLowerCase();
     const fieldName = txt(field?.[nameKey] ?? field?.t ?? field?.title) || 'no_name';
@@ -239,12 +240,12 @@ function parseOnePasswordFieldsIntoCipher(
     }
     if (Number(cipher.type) === 1) {
       const login = cipher.login as Record<string, unknown>;
-      if (!txt(login.username) && designation === 'username') {
-        login.username = value;
+      if (!credentialVal(login.username) && designation === 'username') {
+        login.username = credentialVal(raw);
         continue;
       }
-      if (!txt(login.password) && designation === 'password') {
-        login.password = value;
+      if (!credentialVal(login.password) && designation === 'password') {
+        login.password = credentialVal(raw);
         continue;
       }
       if (!txt(login.totp) && (designation.startsWith('totp_') || isTotpFieldName(designation) || isTotpFieldName(fieldName))) {
@@ -319,7 +320,7 @@ function parseOnePasswordFieldsIntoCipher(
 
 function parseOnePasswordPasswordHistory(cipher: Record<string, unknown>, history: any[]): void {
   const parsed = (history || [])
-    .map((h) => ({ password: val(h?.value), lastUsedDate: parseEpochMaybe(h?.time) }))
+    .map((h) => ({ password: credentialVal(h?.value), lastUsedDate: parseEpochMaybe(h?.time) }))
     .filter((x) => !!x.password && !!x.lastUsedDate)
     .sort((a, b) => String(b.lastUsedDate).localeCompare(String(a.lastUsedDate)))
     .slice(0, 5);
@@ -378,7 +379,7 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
     }
     if (Number(cipher.type) === 1) {
       setLoginUris(cipher.login as Record<string, unknown>, uris);
-      (cipher.login as Record<string, unknown>).password = val(details?.password);
+      (cipher.login as Record<string, unknown>).password = credentialVal(details?.password);
     }
     cipher.notes = val(details?.notesPlain);
     parseOnePasswordPasswordHistory(cipher, details?.passwordHistory || []);
@@ -457,12 +458,12 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
           }
           setLoginUris(cipher.login as Record<string, unknown>, urls);
           if (txt(item?.categoryUuid) === '005' && !txt((cipher.login as Record<string, unknown>).password)) {
-            (cipher.login as Record<string, unknown>).password = val(item?.details?.password);
+            (cipher.login as Record<string, unknown>).password = credentialVal(item?.details?.password);
           }
         }
 
         for (const loginField of item?.details?.loginFields || []) {
-          const lv = txt(loginField?.value);
+          const lv = credentialVal(loginField?.value) ?? '';
           if (!lv) continue;
           const designation = txt(loginField?.designation).toLowerCase();
           const fieldName = txt(loginField?.name);
@@ -575,15 +576,15 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
                 addLoginUri(login, fieldValue);
                 continue;
               }
-              if ((fieldId === 'username' || onePasswordCsvFieldLabel(fieldTitleLocal) === 'username') && !txt(login.username)) {
+              if ((fieldId === 'username' || onePasswordCsvFieldLabel(fieldTitleLocal) === 'username') && !credentialVal(login.username)) {
                 login.username = fieldValue;
                 continue;
               }
-              if ((fieldId === 'password' || onePasswordCsvFieldLabel(fieldTitleLocal) === 'password') && !txt(login.password)) {
+              if ((fieldId === 'password' || onePasswordCsvFieldLabel(fieldTitleLocal) === 'password') && !credentialVal(login.password)) {
                 login.password = fieldValue;
                 continue;
               }
-              if (txt(item?.categoryUuid) === '112' && onePasswordCsvFieldLabel(fieldTitleLocal) === 'credential' && !txt(login.password)) {
+              if (txt(item?.categoryUuid) === '112' && onePasswordCsvFieldLabel(fieldTitleLocal) === 'credential' && !credentialVal(login.password)) {
                 login.password = fieldValue;
                 continue;
               }

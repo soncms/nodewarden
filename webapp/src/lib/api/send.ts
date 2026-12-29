@@ -100,8 +100,8 @@ export async function createSend(
   const passwordHash = password ? await hashSendPasswordB64(password, sendKeyMaterial) : null;
 
   if (draft.type === 'text') {
-    const text = String(draft.text || '').trim();
-    if (!text) throw new Error('Send text is required');
+    const text = String(draft.text || '');
+    if (!text.trim()) throw new Error('Send text is required');
     const textCipher = await encryptTextValue(text, sendKey.enc, sendKey.mac);
 
     const payload = {
@@ -215,11 +215,11 @@ export async function updateSend(
     key: send.key,
     text: {
       text: textCipher,
-      hidden: false,
+      hidden: !!send.text?.hidden,
     },
     maxAccessCount,
-    password: passwordHash,
-    hideEmail: false,
+    // An absent field preserves the server password; only an explicit removal clears it.
+    ...(passwordHash ? { password: passwordHash } : draft.hasPassword === false && send.password ? { password: '' } : {}),
     disabled: !!draft.disabled,
     deletionDate: deletionIso,
     expirationDate: expirationIso,
@@ -255,7 +255,7 @@ export async function bulkDeleteSends(authedFetch: AuthedFetch, ids: string[]): 
 
 async function buildPublicSendAccessPayload(password?: string, keyPart?: string | null): Promise<Record<string, unknown>> {
   const payload: Record<string, unknown> = {};
-  const plainPassword = String(password || '').trim();
+  const plainPassword = String(password || '');
   if (!plainPassword) return payload;
 
   if (keyPart) {

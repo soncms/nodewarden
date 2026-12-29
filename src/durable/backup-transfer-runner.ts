@@ -1,3 +1,5 @@
+import { LIMITS } from '../config/limits';
+import { MAX_RESTORE_PREFETCH_BYTES, MAX_RESTORE_PREFETCH_FILES } from '../services/backup-attachment-prefetch';
 import type { Env } from '../types';
 import type { BackupDestinationRecord } from '../services/backup-config';
 import {
@@ -9,7 +11,11 @@ import {
 } from '../services/backup-config';
 import {
   createRemoteBackupTransferSession,
+  verifyRemoteAttachments,
+  type AttachmentCheck,
   downloadRemoteBackupFile,
+  RemoteBackupNotFoundError,
+  RemoteBackupTooLargeError,
   ensureRemoteRestoreCandidate,
 } from '../services/backup-uploader';
 import { getBlobObject } from '../services/blob-store';
@@ -36,9 +42,7 @@ interface BackupJobState {
 
 interface RemoteAttachmentChunkRequest {
   destination: BackupDestinationRecord;
-  attachments: Array<{
-    blobName: string;
-  }>;
+  attachments: AttachmentCheck[];
 }
 
 interface RemoteAttachmentDownloadRequest {
@@ -81,6 +85,7 @@ function badRequest(message: string, status: number = 400): Response {
 
 export class BackupTransferRunner {
   private lastHeartbeatAt = 0;
+  private activeToken: string | null = null;
 
   constructor(
     private readonly state: DurableObjectState,
@@ -89,23 +94,29 @@ export class BackupTransferRunner {
   }
 
   private async acquireJob(reason: string): Promise<string | null> {
-    const nowMs = Date.now();
-    const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
-    if (current?.expiresAtMs && current.expiresAtMs > nowMs) {
-      return null;
-    }
-
+    if (this.activeToken) return null;
     const token = crypto.randomUUID();
-    const nowIso = new Date(nowMs).toISOString();
-    await this.state.storage.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
-      token,
-      reason,
-      acquiredAt: nowIso,
-      touchedAt: nowIso,
-      expiresAtMs: nowMs + BACKUP_JOB_LEASE_MS,
-    });
-    this.lastHeartbeatAt = 0;
-    return token;
+    // Reserve before the first await. Do not let an expired persisted heartbeat
+    // displace a still-running request in this same isolate.
+    this.activeToken = token;
+    try {
+      const nowMs = Date.now();
+      const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
+      if (current?.expiresAtMs && current.expiresAtMs > nowMs) {
+        this.activeToken = null;
+        return null;
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      await this.state.storage.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
+        token, reason, acquiredAt: nowIso, touchedAt: nowIso,
+        expiresAtMs: nowMs + BACKUP_JOB_LEASE_MS,
+      });
+      this.lastHeartbeatAt = 0;
+      return token;
+    } catch (error) {
+      this.activeToken = null;
+      throw error;
+    }
   }
 
   private async touchJob(token: string): Promise<void> {
@@ -114,7 +125,7 @@ export class BackupTransferRunner {
     this.lastHeartbeatAt = nowMs;
 
     const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
-    if (current?.token !== token) return;
+    if (current?.token !== token) throw new Error('Backup job no longer owns its lease');
 
     await this.state.storage.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
       ...current,
@@ -124,9 +135,11 @@ export class BackupTransferRunner {
   }
 
   private async releaseJob(token: string): Promise<void> {
-    const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
-    if (current?.token === token) {
-      await this.state.storage.delete(BACKUP_JOB_STATE_KEY);
+    try {
+      const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
+      if (current?.token === token) await this.state.storage.delete(BACKUP_JOB_STATE_KEY);
+    } finally {
+      if (this.activeToken === token) this.activeToken = null;
     }
   }
 
@@ -209,6 +222,7 @@ export class BackupTransferRunner {
     }
 
     let completed = 0;
+    const attempted = new Set<string>();
     const failures: Array<{ destinationId: string; error: string }> = [];
     try {
       await this.touchJob(token);
@@ -220,8 +234,8 @@ export class BackupTransferRunner {
         const settings = await loadBackupSettings(storage, this.env, 'UTC');
         const now = new Date();
         const dueDestinations = settings.destinations.filter((destination) =>
-          isBackupDueNow(destination, now, BACKUP_SCHEDULER_WINDOW_MINUTES)
-          || hasBackupSlotBetween(destination, new Date(scanStartMs), now)
+          !attempted.has(destination.id) && (isBackupDueNow(destination, now, BACKUP_SCHEDULER_WINDOW_MINUTES)
+          || hasBackupSlotBetween(destination, new Date(scanStartMs), now))
         );
 
         if (!dueDestinations.length) {
@@ -230,6 +244,7 @@ export class BackupTransferRunner {
 
         scanStartMs = now.getTime();
         for (const destination of dueDestinations) {
+          attempted.add(destination.id);
           await this.touchJob(token);
           try {
             await executeConfiguredBackup(
@@ -251,12 +266,13 @@ export class BackupTransferRunner {
       }
 
       return new Response(JSON.stringify({
-        ok: true,
+        ok: !failures.length,
+        ...(failures.length && { error: "One or more scheduled backups failed" }),
         completed,
         failed: failures.length,
         failures,
       }), {
-        status: 200,
+        status: failures.length ? 502 : 200,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -375,9 +391,13 @@ export class BackupTransferRunner {
       if (!body?.destination || !isSafeBackupAttachmentBlobName(blobName)) {
         return badRequest('Remote attachment download payload is invalid');
       }
-      const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`).catch(() => null);
-      if (!file) {
-        return badRequest('Remote attachment not found', 404);
+      let file;
+      try {
+        file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, LIMITS.attachment.maxFileSizeBytes);
+      } catch (error) {
+        if (error instanceof RemoteBackupNotFoundError) return badRequest('Remote attachment not found', 404);
+        if (error instanceof RemoteBackupTooLargeError) return badRequest('Remote attachment too large', 413);
+        return badRequest('Remote attachment download failed', 502);
       }
       return new Response(file.bytes, {
         status: 200,
@@ -400,24 +420,33 @@ export class BackupTransferRunner {
           .map((blobName) => String(blobName || '').trim())
           .filter(isSafeBackupAttachmentBlobName)
       ));
-      if (!body?.destination || !blobNames.length || blobNames.length > 40) {
+      if (!body?.destination || !blobNames.length || blobNames.length > MAX_RESTORE_PREFETCH_FILES) {
         return badRequest('Remote attachment batch download payload is invalid');
       }
 
       const encoder = new TextEncoder();
       const entries: Array<{ blobName: string; path: string }> = [];
       const files: Record<string, Uint8Array> = {};
+      let totalBytes = 0;
       for (let i = 0; i < blobNames.length; i += 1) {
         const blobName = blobNames[i];
-        const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`).catch(() => null);
-        if (!file) continue;
+        let file;
+        try {
+          file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, MAX_RESTORE_PREFETCH_BYTES - totalBytes);
+        } catch (error) {
+          if (error instanceof RemoteBackupNotFoundError) continue;
+          if (error instanceof RemoteBackupTooLargeError) return badRequest('Attachment batch too large', 413);
+          return badRequest('Remote attachment download failed', 502);
+        }
+        totalBytes += file.bytes.byteLength;
+        if (totalBytes > MAX_RESTORE_PREFETCH_BYTES) return badRequest('Attachment batch too large', 413);
         const path = `files/${i}.bin`;
         entries.push({ blobName, path });
         files[path] = file.bytes;
       }
       files['manifest.json'] = encoder.encode(JSON.stringify({ version: 1, entries }));
 
-      return new Response(zipSync(files), {
+      return new Response(zipSync(files, { level: 0 }), {
         status: 200,
         headers: {
           'Content-Type': 'application/zip',
@@ -426,7 +455,8 @@ export class BackupTransferRunner {
       });
     }
 
-    if (url.pathname !== '/internal/upload-attachment-chunk') {
+    const verifyOnly = url.pathname === '/internal/verify-attachment-chunk';
+    if (!verifyOnly && url.pathname !== '/internal/upload-attachment-chunk') {
       return badRequest('Not found', 404);
     }
 
@@ -439,6 +469,19 @@ export class BackupTransferRunner {
 
     if (!body?.destination || !Array.isArray(body.attachments)) {
       return badRequest('Attachment chunk payload is invalid');
+    }
+
+    if (verifyOnly) {
+      if (body.attachments.some(ref => !isSafeBackupAttachmentBlobName(ref?.blobName) ||
+          !Number.isSafeInteger(ref.sizeBytes) || ref.sizeBytes < 0 || ref.sizeBytes > LIMITS.attachment.maxFileSizeBytes)) {
+        return badRequest('Invalid attachment verification request');
+      }
+      try {
+        await verifyRemoteAttachments(body.destination, body.attachments);
+        return new Response(null, { status: 204 });
+      } catch (error) {
+        return badRequest(error instanceof Error ? error.message : 'Attachment verification failed', 502);
+      }
     }
 
     const remoteSession = createRemoteBackupTransferSession(body.destination);
@@ -456,6 +499,7 @@ export class BackupTransferRunner {
       }
 
       const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
+      if (bytes.byteLength !== attachment.sizeBytes) return badRequest('Backup attachment size mismatch', 409);
       await remoteSession.putFile(`attachments/${blobName}`, bytes, {
         contentType: object.contentType,
       });

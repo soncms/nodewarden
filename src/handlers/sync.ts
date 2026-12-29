@@ -1,6 +1,5 @@
-import { Env, SyncResponse, CipherResponse, FolderResponse, ProfileResponse } from '../types';
+import { Env, User, SyncResponse, CipherResponse, FolderResponse, ProfileResponse } from '../types';
 import { StorageService } from '../services/storage';
-import { errorResponse } from '../utils/response';
 import { cipherToResponse, isCipherResponseSyncCompatible, shouldPreserveRepairableCipherUris } from './ciphers';
 import { sendToResponse } from './sends';
 import { LIMITS } from '../config/limits';
@@ -36,17 +35,28 @@ function buildSyncCacheRequest(
 }
 
 async function readSyncCache(cacheRequest: Request): Promise<Response | null> {
-  const hit = await caches.default.match(cacheRequest);
+  if (typeof caches === 'undefined') return null;
+  const hit = await caches.default?.match(cacheRequest).catch(() => undefined);
   if (!hit) return null;
   return new Response(hit.body, hit);
 }
 
 async function writeSyncCache(cacheRequest: Request, response: Response): Promise<void> {
-  await caches.default.put(cacheRequest, response.clone());
+  if (typeof caches === 'undefined') return;
+  await caches.default?.put(cacheRequest, response.clone()).catch(() => undefined);
+}
+
+// Cache API hits and fresh responses must not be reused by a browser after
+// logout/account switching. The Worker cache uses its own scoped key and TTL.
+function toClient(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', 'private, no-store');
+  return new Response(response.body, { status: response.status, headers });
 }
 
 // GET /api/sync
-export async function handleSync(request: Request, env: Env, userId: string): Promise<Response> {
+export async function handleSync(request: Request, env: Env, user: User): Promise<Response> {
+  const userId = user.id;
   const storage = new StorageService(env.DB);
   const url = new URL(request.url);
   const excludeDomainsParam = url.searchParams.get('excludeDomains');
@@ -54,11 +64,6 @@ export async function handleSync(request: Request, env: Env, userId: string): Pr
   const excludeSendsParam = url.searchParams.get('excludeSends');
   const excludeSends = excludeSendsParam !== null && /^(1|true|yes)$/i.test(excludeSendsParam);
   const preserveRepairableUris = shouldPreserveRepairableCipherUris(request);
-
-  const user = await storage.getUserById(userId);
-  if (!user) {
-    return errorResponse('User not found', 404);
-  }
 
   const [revisionDate, accountPasskeys, twoFactorPasskeyCount] = await Promise.all([
     storage.getRevisionDate(userId),
@@ -77,7 +82,7 @@ export async function handleSync(request: Request, env: Env, userId: string): Pr
   const cacheRequest = buildSyncCacheRequest(request, userId, revisionDate, accountPasskeyCacheTag, hasTwoFactorPasskey, excludeDomains, excludeSends, preserveRepairableUris);
   const cachedResponse = await readSyncCache(cacheRequest);
   if (cachedResponse) {
-    return cachedResponse;
+    return toClient(cachedResponse);
   }
 
   const [ciphers, folders, sends, attachmentsByCipher, domainSettings] = await Promise.all([
@@ -154,5 +159,5 @@ export async function handleSync(request: Request, env: Env, userId: string): Pr
     },
   });
   await writeSyncCache(cacheRequest, response);
-  return response;
+  return toClient(response);
 }

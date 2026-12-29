@@ -124,12 +124,12 @@ test('Authorization bearer token still authenticates notifications', async () =>
   const { env, forwardedHubUrls } = createTestEnv();
   const token = await validAccessToken();
   const response = await handleNotificationsHub(new Request(
-    'https://vault.example.test/notifications/hub',
+    'https://vault.example.test/notifications/hub?nw_did=unverified-device&nw_auth_request_id=ignored',
     { headers: { Authorization: `Bearer ${token}`, Upgrade: 'websocket' } }
   ), env);
 
   assert.equal(response.status, 204);
-  assert.equal(new URL(forwardedHubUrls[0]).searchParams.get('nw_uid'), userId);
+  assert.deepEqual([...new URL(forwardedHubUrls[0]).searchParams], [['nw_uid', userId]]);
 });
 
 test('negotiate issues a short-lived one-time websocket connection token', async () => {

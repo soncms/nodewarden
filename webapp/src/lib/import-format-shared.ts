@@ -12,6 +12,13 @@ export function val(v: unknown, fallback: string | null = null): string | null {
   return s ? s : fallback;
 }
 
+// Login credentials are opaque, not display labels. Trimming them can make
+// imported logins unusable (including entirely whitespace-valued passwords).
+export function credentialVal(v: unknown, fallback: string | null = null): string | null {
+  if (v === null || v === undefined || v === '') return fallback;
+  return String(v);
+}
+
 export function normalizeUri(raw: string): string | null {
   const s = txt(raw);
   if (!s) return null;
@@ -122,8 +129,8 @@ export function convertToNoteIfNeeded(cipher: Record<string, unknown>): void {
   if (Number(cipher.type || 1) !== 1) return;
   const login = cipher.login as Record<string, unknown> | null;
   const hasLoginData =
-    !!txt(login?.username) ||
-    !!txt(login?.password) ||
+    !!credentialVal(login?.username) ||
+    !!credentialVal(login?.password) ||
     !!txt(login?.totp) ||
     (Array.isArray(login?.uris) && login!.uris.length > 0);
   if (hasLoginData) return;

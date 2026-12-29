@@ -1,3 +1,4 @@
+import { consumeTwoFactorRecovery } from '../services/two-factor-recovery';
 import { Env, User } from '../types';
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
@@ -314,6 +315,17 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   const kdfErr = validateKdfParams(body.kdf, body.kdfIterations, body.kdfMemory, body.kdfParallelism);
   if (kdfErr) return errorResponse(kdfErr, 400);
 
+  // Reject unavailable registrations before doing expensive password hashing.
+  // The insert re-checks bootstrap/invitation eligibility in its own write.
+  const userCount = await storage.getUserCount();
+  if (userCount > 0) {
+    if (!inviteCode) return errorResponse('Invite code is required', 403);
+    const invite = await storage.getInvite(inviteCode);
+    if (!invite || invite.status !== 'active' || invite.expiresAt <= new Date().toISOString()) {
+      return errorResponse('Invite code is invalid or expired', 403);
+    }
+  }
+
   const now = new Date().toISOString();
   const auth = new AuthService(env);
   const serverHash = await auth.hashPasswordServer(masterPasswordHash);
@@ -350,7 +362,6 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     updatedAt: now,
   };
 
-  const userCount = await storage.getUserCount();
   if (userCount === 0) {
     user.role = 'admin';
     const created = await storage.createFirstUser(user);
@@ -370,35 +381,14 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     return jsonResponse({ success: true, role: user.role }, 200);
   }
 
-  if (!inviteCode) {
-    return errorResponse('Invite code is required', 403);
-  }
-
-  const inviteMarked = await storage.markInviteUsed(inviteCode, user.id);
-  if (!inviteMarked) {
-    return errorResponse('Invite code is invalid or expired', 403);
-  }
-
   try {
-    await storage.createUser(user);
+    if (!await storage.createInvitedUser(user, inviteCode)) {
+      return errorResponse('Invite code is invalid or expired', 403);
+    }
   } catch (error) {
-    await storage.revertInviteUsed(inviteCode, user.id);
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('unique') || msg.includes('constraint')) {
-      return errorResponse('Email already registered', 409);
-    }
-    console.error('Registration failed after invite reservation:', error);
+    if (msg.includes('unique')) return errorResponse('Email already registered', 409);
     throw error;
-  }
-
-  try {
-    const assigned = await storage.assignInviteUsedBy(inviteCode, user.id);
-    if (!assigned) {
-      console.warn('Invite used_by was not assigned after registration', { inviteCode, userId: user.id });
-    }
-  } catch (error) {
-    // The invite is already consumed. Do not reactivate it after the user row exists.
-    console.error('Invite used_by assignment failed after registration:', error);
   }
 
   await writeAuditEvent(storage, {
@@ -503,6 +493,7 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
   const storage = new StorageService(env.DB);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let body: {
     masterPasswordHint?: string | null;
@@ -520,7 +511,7 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
 
   user.masterPasswordHint = masterPasswordHint;
   user.updatedAt = new Date().toISOString();
-  await storage.saveUser(user);
+  if (!await storage.updateAccount(before, user)) return errorResponse('Account changed. Refresh and try again.', 409);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.profile.update',
@@ -588,6 +579,7 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   if (!user) {
     return errorResponse('User not found', 404);
   }
+  const before = { ...user };
 
   let body: {
     masterPasswordHash?: string;
@@ -623,7 +615,7 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   if (body.publicKey) user.publicKey = body.publicKey;
   user.updatedAt = new Date().toISOString();
 
-  await storage.saveUser(user);
+  if (!await storage.updateAccount(before, user)) return errorResponse('Account changed. Refresh and try again.', 409);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.keys.update',
@@ -648,6 +640,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let body: {
     masterPasswordHash?: string;
@@ -775,9 +768,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   }
   user.securityStamp = generateUUID();
   user.updatedAt = new Date().toISOString();
-  await storage.saveUser(user);
-  await storage.deleteRefreshTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
+  if (!await storage.updateAccount(before, user, true)) return errorResponse('Account changed. Refresh and try again.', 409);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'user.password.change',
@@ -989,6 +980,7 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
   const storage = new StorageService(env.DB);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let body: Record<string, unknown>;
   try {
@@ -1017,9 +1009,8 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
     user.totpRecoveryCode = createRecoveryCode();
   }
   user.updatedAt = new Date().toISOString();
-  await storage.saveUser(user);
+  if (!await storage.updateAccount(before, user)) return errorResponse('Account changed. Refresh and try again.', 409);
   await storage.deleteRefreshTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.totp.enable',
@@ -1039,6 +1030,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let body: Record<string, unknown>;
   try {
@@ -1096,9 +1088,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
     user.totpRecoveryCode = createRecoveryCode();
   }
   user.updatedAt = new Date().toISOString();
-  await storage.saveUser(user);
-  await storage.deleteRefreshTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
+  if (!await storage.updateTwoFactor(before, user, 'yubikey')) return errorResponse('Account changed. Refresh and try again.', 409);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.yubikey.enable',
@@ -1215,6 +1205,7 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let body: Record<string, unknown>;
   try {
@@ -1242,16 +1233,11 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
     user.yubikeyKey4 = null;
     user.yubikeyKey5 = null;
     user.yubikeyNfc = false;
-  } else {
-    const credentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
-    for (const credential of credentials) {
-      await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
-    }
   }
   user.updatedAt = new Date().toISOString();
-  await storage.saveUser(user);
-  await storage.deleteRefreshTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
+  const change = type === TWO_FACTOR_PROVIDER_WEBAUTHN ? 'disableWebAuthn'
+    : type === TWO_FACTOR_PROVIDER_YUBIKEY ? 'yubikey' : 'authenticator';
+  if (!await storage.updateTwoFactor(before, user, change)) return errorResponse('Account changed. Refresh and try again.', 409);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: type === TWO_FACTOR_PROVIDER_AUTHENTICATOR
@@ -1277,6 +1263,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let body: {
     enabled?: boolean;
@@ -1320,9 +1307,8 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
       user.totpRecoveryCode = createRecoveryCode();
     }
     user.updatedAt = new Date().toISOString();
-    await storage.saveUser(user);
+    if (!await storage.updateAccount(before, user)) return errorResponse('Account changed. Refresh and try again.', 409);
     await storage.deleteRefreshTokensByUserId(user.id);
-    AuthService.invalidateUserCache(user.id);
     await writeAuditEvent(storage, {
       actorUserId: user.id,
       action: 'account.totp.enable',
@@ -1344,9 +1330,8 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
 
     user.totpSecret = null;
     user.updatedAt = new Date().toISOString();
-    await storage.saveUser(user);
+    if (!await storage.updateAccount(before, user)) return errorResponse('Account changed. Refresh and try again.', 409);
     await storage.deleteRefreshTokensByUserId(user.id);
-    AuthService.invalidateUserCache(user.id);
     await writeAuditEvent(storage, {
       actorUserId: user.id,
       action: 'account.totp.disable',
@@ -1368,6 +1353,7 @@ export async function handleGetTotpRecoveryCode(request: Request, env: Env, user
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let body: Record<string, string | undefined>;
   try {
@@ -1390,7 +1376,7 @@ export async function handleGetTotpRecoveryCode(request: Request, env: Env, user
   if (!user.totpRecoveryCode) {
     user.totpRecoveryCode = createRecoveryCode();
     user.updatedAt = new Date().toISOString();
-    await storage.saveUser(user);
+    if (!await storage.updateAccount(before, user)) return errorResponse('Account changed. Refresh and try again.', 409);
   }
 
   return jsonResponse({
@@ -1459,24 +1445,10 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
     return errorResponse('Invalid credentials or recovery code', 400);
   }
 
-  user.totpSecret = null;
-  user.yubikeyKey1 = null;
-  user.yubikeyKey2 = null;
-  user.yubikeyKey3 = null;
-  user.yubikeyKey4 = null;
-  user.yubikeyKey5 = null;
-  user.yubikeyNfc = false;
-  const webAuthnCredentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
-  for (const credential of webAuthnCredentials) {
-    await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
+  if (!await consumeTwoFactorRecovery(env.DB, user)) {
+    await rateLimit.recordFailedLogin(recoverLimitKey);
+    return errorResponse('Invalid credentials or recovery code', 400);
   }
-  user.totpRecoveryCode = createRecoveryCode();
-  user.securityStamp = generateUUID();
-  user.updatedAt = new Date().toISOString();
-  await storage.saveUser(user);
-  await storage.deleteRefreshTokensByUserId(user.id);
-  await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
   await rateLimit.clearLoginAttempts(recoverLimitKey);
   await safeWriteAuditEvent(env, {
     actorUserId: user.id,
@@ -1594,6 +1566,7 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let body: Record<string, string | undefined>;
   try {
@@ -1624,8 +1597,7 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
   if (rotate || !user.apiKey) {
     user.apiKey = randomStringAlphanum(LIMITS.auth.clientSecretLength);
     user.updatedAt = new Date().toISOString();
-    await storage.saveUser(user);
-    AuthService.invalidateUserCache(user.id);
+    if (!await storage.updateAccount(before, user)) return errorResponse('Account changed. Refresh and try again.', 409);
     auditAction = rotate ? 'account.api_key.rotate' : 'account.api_key.create';
   }
   await writeAuditEvent(storage, {

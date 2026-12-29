@@ -244,12 +244,14 @@ export async function assertAccountPasskeyCredential(
     throw new Error('Passkey assertion could not be verified');
   }
 
-  await storage.updateAccountPasskeyCounter(
+  const counterSaved = await storage.updateAccountPasskeyCounter(
     credential.userId,
     credential.credentialId,
+    credential.purpose,
     verification.authenticationInfo.newCounter,
     new Date().toISOString()
   );
+  if (!counterSaved) throw new Error('Passkey was removed or changed. Try again.');
   credential.counter = verification.authenticationInfo.newCounter;
   return { user, credential };
 }
@@ -334,12 +336,14 @@ export async function assertTwoFactorPasskeyCredential(
     throw new Error('Passkey assertion could not be verified');
   }
 
-  await storage.updateAccountPasskeyCounter(
+  const counterSaved = await storage.updateAccountPasskeyCounter(
     credential.userId,
     credential.credentialId,
+    credential.purpose,
     verification.authenticationInfo.newCounter,
     new Date().toISOString()
   );
+  if (!counterSaved) throw new Error('Passkey was removed or changed. Try again.');
   credential.counter = verification.authenticationInfo.newCounter;
   return credential;
 }
@@ -400,6 +404,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   }
 
   const storage = new StorageService(env.DB);
+  const before = { ...user };
   const currentCount = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor');
   if (currentCount >= MAX_TWO_FACTOR_PASSKEYS) {
     return errorResponse('Maximum WebAuthn credential count reached.', 400);
@@ -448,7 +453,8 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
 
   const now = new Date().toISOString();
   const transports = normalizeTransports(registrationResponse.response.transports);
-  await storage.saveAccountPasskeyCredential({
+  const after = { ...before, totpRecoveryCode: before.totpRecoveryCode || createRecoveryCode(), updatedAt: now };
+  const saved = await storage.updateTwoFactor(before, after, {
     id: generateUUID(),
     userId,
     purpose: 'twoFactor',
@@ -466,14 +472,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
     createdAt: now,
     updatedAt: now,
   });
-
-  if (!user.totpRecoveryCode) {
-    user.totpRecoveryCode = createRecoveryCode();
-    user.updatedAt = now;
-    await storage.saveUser(user);
-  }
-  await storage.deleteRefreshTokensByUserId(userId);
-  AuthService.invalidateUserCache(userId);
+  if (!saved) return errorResponse('Account changed. Refresh and try again.', 409);
 
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
@@ -514,7 +513,6 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
   const deleted = await storage.deleteAccountPasskeyCredential(userId, credential.id, 'twoFactor');
   if (!deleted) return errorResponse('Unable to delete WebAuthn credential.', 400);
   await storage.deleteRefreshTokensByUserId(userId);
-  AuthService.invalidateUserCache(userId);
 
   await safeWriteAuditEvent(env, {
     actorUserId: userId,

@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS users (
   verify_devices INTEGER NOT NULL DEFAULT 0,
   totp_secret TEXT,
   totp_recovery_code TEXT,
+  yubikey_key1 TEXT,
+  yubikey_key2 TEXT,
+  yubikey_key3 TEXT,
+  yubikey_key4 TEXT,
+  yubikey_key5 TEXT,
+  yubikey_nfc INTEGER NOT NULL DEFAULT 0,
   api_key TEXT,
   user_key_id TEXT,
   created_at TEXT NOT NULL,
@@ -141,6 +147,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expiry ON refresh_tokens(expires_at);
 
 CREATE TABLE IF NOT EXISTS invites (
   code TEXT PRIMARY KEY,
@@ -219,6 +226,7 @@ CREATE TABLE IF NOT EXISTS auth_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_requests_user_created
   ON auth_requests(user_id, creation_date);
+CREATE INDEX IF NOT EXISTS idx_auth_requests_prune ON auth_requests(creation_date);
 CREATE INDEX IF NOT EXISTS idx_auth_requests_user_pending
   ON auth_requests(user_id, approved, response_date, authentication_date, creation_date);
 CREATE INDEX IF NOT EXISTS idx_auth_requests_device_pending
@@ -233,6 +241,7 @@ CREATE TABLE IF NOT EXISTS trusted_two_factor_device_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_trusted_two_factor_device_tokens_user_device
   ON trusted_two_factor_device_tokens(user_id, device_identifier);
+CREATE INDEX IF NOT EXISTS idx_trusted_device_tokens_expiry ON trusted_two_factor_device_tokens(expires_at);
 
 CREATE TABLE IF NOT EXISTS totp_login_replays (
   user_id TEXT NOT NULL,
@@ -295,3 +304,4 @@ CREATE TABLE IF NOT EXISTS used_attachment_download_tokens (
   jti TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_attachment_download_tokens_expiry ON used_attachment_download_tokens(expires_at);

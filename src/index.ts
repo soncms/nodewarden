@@ -12,10 +12,11 @@ import {
   webVaultNotFoundResponse,
 } from './web-vault-visibility';
 
-let dbInitialized = false;
-let dbInitError: string | null = null;
-let dbInitPromise: Promise<void> | null = null;
-let pushInstallationInitializationScheduled = false;
+// Scope process-local readiness to the actual binding. A redeployed or
+// replaced binding must never inherit another database's schema or push state.
+const readyDatabases = new WeakSet<D1Database>();
+const pendingDatabases = new WeakMap<D1Database, Promise<void>>();
+const scheduledPush = new WeakSet<D1Database>();
 
 const DATABASE_INITIALIZATION_TIMEOUT_MS = 30_000;
 
@@ -28,8 +29,8 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
 }
 
 function schedulePushInstallationInitialization(env: Env, ctx: ExecutionContext): void {
-  if (pushInstallationInitializationScheduled) return;
-  pushInstallationInitializationScheduled = true;
+  if (scheduledPush.has(env.DB)) return;
+  scheduledPush.add(env.DB);
   ctx.waitUntil(
     ensurePushInstallationCredentials(env.DB).catch((error: unknown) => {
       console.error('Failed to initialize push installation credentials:', error);
@@ -76,30 +77,15 @@ async function maybeServeAsset(request: Request, env: Env): Promise<Response | n
 }
 
 async function ensureDatabaseInitialized(env: Env): Promise<void> {
-  if (dbInitialized) return;
-
-  if (!dbInitPromise) {
-    dbInitError = null;
-    let pendingInitialization: Promise<void>;
-    pendingInitialization = (async () => {
-      const storage = new StorageService(env.DB);
-      await withTimeout(storage.initializeDatabase(), DATABASE_INITIALIZATION_TIMEOUT_MS);
-      dbInitialized = true;
-      dbInitError = null;
-    })()
-      .catch((error: unknown) => {
-        console.error('Failed to initialize database:', error);
-        dbInitError = error instanceof Error ? error.message : 'Unknown database initialization error';
-      })
-      .finally(() => {
-        if (dbInitPromise === pendingInitialization) {
-          dbInitPromise = null;
-        }
-      });
-    dbInitPromise = pendingInitialization;
-  }
-
-  await dbInitPromise;
+  const db = env.DB;
+  if (readyDatabases.has(db)) return;
+  const pending = pendingDatabases.get(db);
+  if (pending) return pending;
+  const attempt = withTimeout(new StorageService(db).initializeDatabase(), DATABASE_INITIALIZATION_TIMEOUT_MS)
+    .then(() => { readyDatabases.add(db); })
+    .finally(() => { pendingDatabases.delete(db); });
+  pendingDatabases.set(db, attempt);
+  return attempt;
 }
 
 export default {
@@ -111,39 +97,39 @@ export default {
       return webVaultNotFoundResponse(normalizedRequest);
     }
 
+    // A preflight only needs the origin policy, not a schema probe or push setup.
+    if (normalizedRequest.method === 'OPTIONS') {
+      return applyCors(normalizedRequest, new Response(null, { status: 204 }), env);
+    }
+
     const assetResponse = await maybeServeAsset(normalizedRequest, env);
     if (assetResponse) {
       return applyCors(normalizedRequest, assetResponse, env);
     }
 
-    await ensureDatabaseInitialized(env);
-    if (dbInitError) {
-      // Log full error server-side, return generic message to client.
-      console.error('DB init error (not forwarded to client):', dbInitError);
-      const resp = jsonResponse(
-        {
+    const resp = await handleRequest(normalizedRequest, env, ctx, async () => {
+      try {
+        await ensureDatabaseInitialized(env);
+      } catch (error) {
+        console.error('Failed to initialize database:', error);
+        return jsonResponse({
           error: 'Database not initialized',
           error_description: 'Database initialization failed. Check server logs for details.',
-          ErrorModel: {
-            Message: 'Service temporarily unavailable',
-            Object: 'error',
-          },
-        },
-        500
-      );
-      return applyCors(normalizedRequest, resp, env);
-    }
-
-    schedulePushInstallationInitialization(env, ctx);
-    const resp = await handleRequest(normalizedRequest, env, ctx);
+          ErrorModel: { Message: 'Service temporarily unavailable', Object: 'error' },
+        }, 500);
+      }
+      schedulePushInstallationInitialization(env, ctx);
+      return null;
+    });
     return applyCors(normalizedRequest, resp, env);
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     void controller;
-    await ensureDatabaseInitialized(env);
-    if (dbInitError) {
-      console.error('Skipping scheduled backup because DB init failed:', dbInitError);
+    try {
+      await ensureDatabaseInitialized(env);
+    } catch (error) {
+      console.error('Skipping scheduled backup because DB init failed:', error);
       return;
     }
     schedulePushInstallationInitialization(env, ctx);

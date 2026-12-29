@@ -124,3 +124,27 @@ test('uses the official postMessage message contract and iframe-sized fallback s
   assert.match(source, /event\.data === 'start'/);
   assert.match(viteConfig, /endsWith\('-connector\.html'\)/);
 });
+
+test('same-origin connector skips bootstrap and a restarted request ignores late results from the cancelled attempt', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const source = await readFile(new URL('../webapp/public/webauthn-connector.js', import.meta.url), 'utf8');
+  const origin = 'https://vault.example.test';
+  const search = '?' + new URLSearchParams({parent:origin, v:'1', data:encodeBase64Utf8(JSON.stringify(publicKeyOptions))});
+  const posts = [], attempts = [], listeners = new Map(); let bootstraps = 0;
+  const parent = {postMessage(message,target) { assert.equal(target, origin);posts.push(message); }};
+  runInNewContext(source.replace(/^export /gm, ''), {URL,URLSearchParams,Uint8Array,TextDecoder,atob,btoa,AbortController,
+    document:{readyState:'complete',getElementById:()=>({setAttribute(){}})},
+    window:{parent,location:{search,origin},PublicKeyCredential:class{},addEventListener:(k,v)=>listeners.set(k,v)},
+    navigator:{userAgent:'Chrome',credentials:{get:({signal}) => new Promise(resolve=>attempts.push({signal,resolve}))}},
+    fetch:async()=>{bootstraps++;return {ok:true,json:async()=>({})};},
+  });
+  await new Promise(setImmediate);
+  assert.deepEqual(posts,['info|ready']); assert.equal(bootstraps,0); assert.equal(attempts.length,1);
+  const control = (data) => listeners.get('message')({source:parent,origin,data});
+  control('stop'); assert.equal(attempts[0].signal.aborted,true); control('start'); assert.equal(attempts.length,2);
+  const bytes = Uint8Array.of(1);
+  const assertion = id=>({id,rawId:bytes,type:'public-key',response:{authenticatorData:bytes,clientDataJSON:bytes,signature:bytes}});
+  attempts[0].resolve(assertion('old')); await new Promise(setImmediate); assert.equal(posts.length,1);
+  attempts[1].resolve(assertion('current')); await new Promise(setImmediate);
+  assert.equal(posts.length,2); assert.equal(JSON.parse(posts[1].slice('success|'.length)).id,'current');
+});

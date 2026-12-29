@@ -1,4 +1,5 @@
 import { Env, User, Invite } from '../types';
+import { listAdminUserSummaries } from '../services/admin-user-list';
 import { AuthService } from '../services/auth';
 import { StorageService } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
@@ -95,22 +96,7 @@ export async function handleAdminListUsers(
     return errorResponse('Forbidden', 403);
   }
 
-  const storage = new StorageService(env.DB);
-  const users = await storage.getAllUsers();
-  const data = await Promise.all(users.map(async user => {
-    const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') > 0;
-    return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-      status: user.status,
-      twoFactorEnabled: !!user.totpSecret || Boolean(user.yubikeyKey1 || user.yubikeyKey2 || user.yubikeyKey3 || user.yubikeyKey4 || user.yubikeyKey5) || hasTwoFactorPasskey,
-      creationDate: user.createdAt,
-      revisionDate: user.updatedAt,
-      object: 'user',
-    };
-  }));
+  const data = await listAdminUserSummaries(env.DB);
   return jsonResponse({
     data,
     object: 'list',
@@ -129,8 +115,12 @@ export async function handleAdminListAuditLogs(
   }
 
   const url = new URL(request.url);
-  const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 50)));
-  const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+  const requestedLimit = Number(url.searchParams.get('limit') || 50);
+  const offset = Number(url.searchParams.get('offset') || 0);
+  if (!Number.isSafeInteger(requestedLimit) || requestedLimit < 1 || !Number.isSafeInteger(offset) || offset < 0) {
+    return errorResponse('Invalid audit pagination', 400);
+  }
+  const limit = Math.min(200, requestedLimit);
   const category = String(url.searchParams.get('category') || '').trim() || null;
   const level = String(url.searchParams.get('level') || '').trim() || null;
   const q = String(url.searchParams.get('q') || '').trim().toLowerCase() || null;
@@ -323,7 +313,11 @@ export async function handleAdminDeleteAllInvites(
 
   const storage = new StorageService(env.DB);
   const url = new URL(request.url);
-  if (url.searchParams.get('scope') === 'invalid') {
+  const scopes = url.searchParams.getAll('scope');
+  if (scopes.length > 1 || (scopes.length === 1 && !['invalid', 'all'].includes(scopes[0]))) {
+    return errorResponse('Invalid invite deletion scope', 400);
+  }
+  if (scopes[0] === 'invalid') {
     const deleted = await storage.deleteInvalidInvites();
     await writeAuditLog(storage, actorUser.id, 'admin.invite.delete_invalid', 'invite', null, {
       deleted,
@@ -368,14 +362,12 @@ export async function handleAdminSetUserStatus(
   if (!target) {
     return errorResponse('User not found', 404);
   }
+  const before = { ...target };
 
+  if (nextStatus === 'banned') target.securityStamp = crypto.randomUUID();
   target.status = nextStatus;
   target.updatedAt = new Date().toISOString();
-  await storage.saveUser(target);
-  if (nextStatus === 'banned') {
-    await storage.deleteRefreshTokensByUserId(target.id);
-  }
-  AuthService.invalidateUserCache(target.id);
+  if (!await storage.updateAccount(before, target, nextStatus === 'banned')) return errorResponse('Account changed. Refresh and try again.', 409);
   await writeAuditLog(storage, actorUser.id, 'admin.user.status', 'user', target.id, {
     status: nextStatus,
   }, request);
@@ -437,7 +429,6 @@ export async function handleAdminDeleteUser(
 
   await storage.deleteRefreshTokensByUserId(target.id);
   await storage.deleteUserById(target.id);
-  AuthService.invalidateUserCache(target.id);
   await writeAuditLog(storage, actorUser.id, 'admin.user.delete', 'user', target.id, {
     targetEmail: target.email,
   }, request);

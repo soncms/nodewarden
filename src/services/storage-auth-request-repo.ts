@@ -129,10 +129,11 @@ export async function updateAuthRequestResponse(
   return Number(result.meta.changes ?? 0) > 0;
 }
 
-export async function markAuthRequestAuthenticated(db: D1Database, id: string, authenticationDate: string = new Date().toISOString()): Promise<boolean> {
+export async function markAuthRequestAuthenticated(db: D1Database, id: string, userId: string, authenticationDate: string = new Date().toISOString()): Promise<boolean> {
   const result = await db
-    .prepare('UPDATE auth_requests SET authentication_date = ? WHERE id = ? AND authentication_date IS NULL')
-    .bind(authenticationDate, id)
+    .prepare('UPDATE auth_requests SET authentication_date = ? WHERE id = ? AND user_id = ? AND type = 0 ' +
+      'AND approved = 1 AND response_date IS NOT NULL AND authentication_date IS NULL AND creation_date > ?')
+    .bind(authenticationDate, id, userId, new Date(Date.parse(authenticationDate) - AUTH_REQUEST_EXPIRATION_MS).toISOString())
     .run();
   return Number(result.meta.changes ?? 0) > 0;
 }

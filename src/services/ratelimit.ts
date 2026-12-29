@@ -12,8 +12,8 @@ const CONFIG = {
 };
 
 export class RateLimitService {
-  private static loginIpTableReady = false;
-  private static strictBudgetTableReady = false;
+  private static loginIpTables = new WeakSet<D1Database>();
+  private static strictBudgetTables = new WeakSet<D1Database>();
   private static lastLoginIpCleanupAt = 0;
   private static lastStrictBudgetCleanupAt = 0;
 
@@ -46,7 +46,7 @@ export class RateLimitService {
   }
 
   private async ensureLoginIpTable(): Promise<void> {
-    if (RateLimitService.loginIpTableReady) return;
+    if (RateLimitService.loginIpTables.has(this.db)) return;
 
     await this.db
       .prepare(
@@ -59,11 +59,11 @@ export class RateLimitService {
       )
       .run();
 
-    RateLimitService.loginIpTableReady = true;
+    RateLimitService.loginIpTables.add(this.db);
   }
 
   private async ensureStrictBudgetTable(): Promise<void> {
-    if (RateLimitService.strictBudgetTableReady) return;
+    if (RateLimitService.strictBudgetTables.has(this.db)) return;
 
     await this.db
       .prepare(
@@ -79,7 +79,7 @@ export class RateLimitService {
     await this.db
       .prepare('CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires ON rate_limit_buckets(expires_at)')
       .run();
-    RateLimitService.strictBudgetTableReady = true;
+    RateLimitService.strictBudgetTables.add(this.db);
   }
 
   private async maybeCleanupStrictBudgets(nowMs: number): Promise<void> {
@@ -120,7 +120,8 @@ export class RateLimitService {
     }
 
     if (row.locked_until && row.locked_until <= now) {
-      await this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?').bind(key).run();
+      // Reset the expired window atomically on the next failure. A separate
+      // DELETE here could erase a newer counter from a concurrent login.
       return { allowed: true, remainingAttempts: CONFIG.LOGIN_MAX_ATTEMPTS };
     }
 
@@ -135,32 +136,26 @@ export class RateLimitService {
     const now = Date.now();
     await this.maybeCleanupLoginAttemptsIp(now);
 
-    // D1 in Workers forbids raw BEGIN/COMMIT statements.
-    // Use a single atomic UPSERT to increment attempts.
-    // This is concurrency-safe because the row is keyed by IP.
-    await this.db
-      .prepare(
-        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, NULL, ?) ' +
-        'ON CONFLICT(ip) DO UPDATE SET attempts = attempts + 1, updated_at = excluded.updated_at'
-      )
-      .bind(key, now)
-      .run();
-
-    const row = await this.db
-      .prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?')
-      .bind(key)
-      .first<{ attempts: number }>();
-
-    const attempts = row?.attempts || 1;
-    if (attempts >= CONFIG.LOGIN_MAX_ATTEMPTS) {
-      const lockedUntil = now + CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
-      await this.db
-        .prepare('UPDATE login_attempts_ip SET locked_until = ?, updated_at = ? WHERE ip = ?')
-        .bind(lockedUntil, now, key)
-        .run();
-      return { locked: true, retryAfterSeconds: CONFIG.LOGIN_LOCKOUT_MINUTES * 60 };
+    // The failure count and the transition into lockout are committed together.
+    // A late failure from a request already in flight must not extend a lock.
+    const lockUntil = now + CONFIG.LOGIN_LOCKOUT_MINUTES * 60_000;
+    const row = await this.db.prepare(
+      `INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at)
+       VALUES (?, 1, CASE WHEN ? <= 1 THEN ? ELSE NULL END, ?)
+       ON CONFLICT(ip) DO UPDATE SET
+         attempts = CASE WHEN locked_until IS NULL THEN attempts + 1
+                         WHEN locked_until <= excluded.updated_at THEN 1 ELSE attempts END,
+         locked_until = CASE WHEN locked_until > excluded.updated_at THEN locked_until
+                             WHEN locked_until IS NULL AND attempts + 1 >= ? THEN ?
+                             ELSE excluded.locked_until END,
+         updated_at = excluded.updated_at
+       RETURNING locked_until`
+    ).bind(key, CONFIG.LOGIN_MAX_ATTEMPTS, lockUntil, now, CONFIG.LOGIN_MAX_ATTEMPTS, lockUntil)
+      .first<{ locked_until: number | null }>();
+    if (!row) throw new Error('Login attempt was not recorded');
+    if (row.locked_until !== null) {
+      return { locked: true, retryAfterSeconds: Math.max(1, Math.ceil((row.locked_until - now) / 1000)) };
     }
-
     return { locked: false };
   }
 
@@ -232,32 +227,15 @@ export class RateLimitService {
     const bucketKey = `${key}:${windowStart}`;
 
     await this.maybeCleanupStrictBudgets(nowMs);
-    await this.db
-      .prepare(
-        'INSERT OR IGNORE INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, 0, ?, ?)'
-      )
-      .bind(bucketKey, windowEndMs, nowMs)
-      .run();
-
-    const update = await this.db
-      .prepare(
-        'UPDATE rate_limit_buckets SET count = count + 1, expires_at = ?, updated_at = ? ' +
-        'WHERE bucket_key = ? AND count < ?'
-      )
-      .bind(windowEndMs, nowMs, bucketKey, max)
-      .run();
-
-    const allowed = Number(update.meta?.changes ?? 0) > 0;
-    const row = await this.db
-      .prepare('SELECT count FROM rate_limit_buckets WHERE bucket_key = ?')
-      .bind(bucketKey)
-      .first<{ count: number }>();
-    const count = Math.max(0, Number(row?.count || 0));
-
-    if (!allowed) {
-      return { allowed: false, remaining: 0, retryAfterSeconds };
-    }
-    return { allowed: true, remaining: Math.max(0, max - count) };
+    // RETURNING yields no row when the guarded update hits the cap. The
+    // returned count belongs to this request, not a later concurrent request.
+    const row = await this.db.prepare(
+      'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, 1, ?, ?) ' +
+      'ON CONFLICT(bucket_key) DO UPDATE SET count = count + 1, expires_at = excluded.expires_at, ' +
+      'updated_at = excluded.updated_at WHERE count < ? RETURNING count'
+    ).bind(bucketKey, windowEndMs, nowMs, max).first<{ count: number }>();
+    if (!row) return { allowed: false, remaining: 0, retryAfterSeconds };
+    return { allowed: true, remaining: Math.max(0, max - row.count) };
   }
 
   // General-purpose fixed-window budget.

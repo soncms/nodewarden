@@ -1,7 +1,6 @@
-import type { Device, TrustedDeviceTokenSummary, User } from '../types';
+import type { Device, TrustedDeviceTokenSummary } from '../types';
 import { generateUUID } from '../utils/uuid';
 
-type GetUserByEmail = (email: string) => Promise<User | null>;
 type TrustedTokenKeyFn = (token: string) => Promise<string>;
 
 function mapDeviceRow(row: any): Device {
@@ -141,29 +140,34 @@ export async function updateDeviceKeys(
   return Number(result.meta.changes ?? 0) > 0;
 }
 
-export async function clearDeviceKeys(
+export async function revokeDeviceTrust(
   db: D1Database,
   userId: string,
-  deviceIdentifiers: string[]
+  deviceIdentifiers: string[],
+  chunkSize: number
 ): Promise<number> {
-  const uniqueIds = Array.from(
-    new Set(deviceIdentifiers.map((id) => String(id || '').trim()).filter(Boolean))
-  );
-  if (!uniqueIds.length) return 0;
-
-  const placeholders = uniqueIds.map(() => '?').join(',');
-  const result = await db
-    .prepare(
-      `UPDATE devices
-       SET encrypted_user_key = NULL,
-           encrypted_public_key = NULL,
-           encrypted_private_key = NULL,
-           updated_at = ?
-       WHERE user_id = ? AND device_identifier IN (${placeholders})`
-    )
-    .bind(new Date().toISOString(), userId, ...uniqueIds)
-    .run();
-  return Number(result.meta.changes ?? 0);
+  const ids = [...new Set(deviceIdentifiers.map((id) => id.trim()).filter(Boolean))];
+  if (!ids.length) return 0;
+  const now = new Date().toISOString();
+  const statements: D1PreparedStatement[] = [];
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    const chunk = ids.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    statements.push(
+      db.prepare(
+        `UPDATE devices SET encrypted_user_key=NULL, encrypted_public_key=NULL, encrypted_private_key=NULL, updated_at=?
+         WHERE user_id=? AND device_identifier IN (${placeholders})`
+      ).bind(now, userId, ...chunk),
+      db.prepare(
+        `DELETE FROM trusted_two_factor_device_tokens WHERE user_id=? AND device_identifier IN (${placeholders})`
+      ).bind(userId, ...chunk)
+    );
+  }
+  // D1 batches are transactional. Do not leave remembered tokens usable
+  // if a key update succeeds and a later token revocation fails.
+  const results = await db.batch(statements);
+  // The API counts device rows, not remembered tokens.
+  return results.reduce((total, r, i) => total + (i % 2 === 0 ? Number(r.meta.changes ?? 0) : 0), 0);
 }
 
 export async function isKnownDevice(db: D1Database, userId: string, deviceIdentifier: string): Promise<boolean> {
@@ -175,14 +179,15 @@ export async function isKnownDevice(db: D1Database, userId: string, deviceIdenti
 }
 
 export async function isKnownDeviceByEmail(
-  getUserByEmail: GetUserByEmail,
-  isKnownDeviceForUser: (userId: string, deviceIdentifier: string) => Promise<boolean>,
+  db: D1Database,
   email: string,
   deviceIdentifier: string
 ): Promise<boolean> {
-  const user = await getUserByEmail(email);
-  if (!user) return false;
-  return isKnownDeviceForUser(user.id, deviceIdentifier);
+  const row = await db.prepare(
+    `SELECT 1 FROM users u JOIN devices d ON d.user_id = u.id
+     WHERE u.email = ? AND d.device_identifier = ? LIMIT 1`
+  ).bind(email.toLowerCase(), deviceIdentifier).first();
+  return row !== null;
 }
 
 export async function getDevicesByUserId(db: D1Database, userId: string): Promise<Device[]> {
@@ -279,14 +284,13 @@ export async function deleteDevicesByUserId(db: D1Database, userId: string): Pro
 
 export async function getTrustedDeviceTokenSummariesByUserId(db: D1Database, userId: string): Promise<TrustedDeviceTokenSummary[]> {
   const now = Date.now();
-  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(now).run();
 
   const res = await db
     .prepare(
       'SELECT device_identifier, MAX(expires_at) AS expires_at, COUNT(*) AS token_count ' +
-        'FROM trusted_two_factor_device_tokens WHERE user_id = ? GROUP BY device_identifier ORDER BY expires_at DESC'
+        'FROM trusted_two_factor_device_tokens WHERE user_id = ? AND expires_at > ? GROUP BY device_identifier ORDER BY expires_at DESC'
     )
-    .bind(userId)
+    .bind(userId, now)
     .all<any>();
 
   return (res.results || []).map((row) => ({
@@ -319,9 +323,8 @@ export async function updateTrustedTwoFactorTokensExpiryByDevice(
   expiresAtMs: number
 ): Promise<number> {
   const now = Date.now();
-  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(now).run();
   const result = await db
-    .prepare('UPDATE trusted_two_factor_device_tokens SET expires_at = ? WHERE user_id = ? AND device_identifier = ? AND expires_at >= ?')
+    .prepare('UPDATE trusted_two_factor_device_tokens SET expires_at = ? WHERE user_id = ? AND device_identifier = ? AND expires_at > ?')
     .bind(expiresAtMs, userId, deviceIdentifier, now)
     .run();
   return Number(result.meta.changes ?? 0);
@@ -336,14 +339,13 @@ export async function saveTrustedTwoFactorDeviceToken(
   expiresAtMs: number
 ): Promise<void> {
   const tokenKey = await trustedTokenKey(token);
-  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(Date.now()).run();
-  await db
-    .prepare(
+  await db.batch([
+    db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at <= ?').bind(Date.now()),
+    db.prepare(
       'INSERT INTO trusted_two_factor_device_tokens(token, user_id, device_identifier, expires_at) VALUES(?, ?, ?, ?) ' +
-        'ON CONFLICT(token) DO UPDATE SET user_id=excluded.user_id, device_identifier=excluded.device_identifier, expires_at=excluded.expires_at'
-    )
-    .bind(tokenKey, userId, deviceIdentifier, expiresAtMs)
-    .run();
+      'ON CONFLICT(token) DO UPDATE SET user_id=excluded.user_id, device_identifier=excluded.device_identifier, expires_at=excluded.expires_at'
+    ).bind(tokenKey, userId, deviceIdentifier, expiresAtMs),
+  ]);
 }
 
 export async function getTrustedTwoFactorDeviceTokenUserId(
@@ -355,14 +357,8 @@ export async function getTrustedTwoFactorDeviceTokenUserId(
   const now = Date.now();
   const tokenKey = await trustedTokenKey(token);
   const row = await db
-    .prepare('SELECT user_id, expires_at FROM trusted_two_factor_device_tokens WHERE token = ? AND device_identifier = ?')
-    .bind(tokenKey, deviceIdentifier)
-    .first<{ user_id: string; expires_at: number }>();
-
-  if (!row) return null;
-  if (row.expires_at && row.expires_at < now) {
-    await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE token = ?').bind(tokenKey).run();
-    return null;
-  }
-  return row.user_id;
+    .prepare('SELECT user_id FROM trusted_two_factor_device_tokens WHERE token = ? AND device_identifier = ? AND expires_at > ?')
+    .bind(tokenKey, deviceIdentifier, now)
+    .first<{user_id: string}>();
+  return row?.user_id ?? null;
 }

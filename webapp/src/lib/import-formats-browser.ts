@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUris, processKvp, txt, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUris, processKvp, txt, val, credentialVal } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -118,8 +118,8 @@ export function parseChromeCsv(textRaw: string): CiphersImportPayload {
     const uri = m ? `androidapp://${m[1]}` : normalizeUri(row.url || '');
     cipher.name = val(row.name, m?.[1] || '--');
     const login = cipher.login as Record<string, unknown>;
-    login.username = val(row.username);
-    login.password = val(row.password);
+    login.username = credentialVal(row.username);
+    login.password = credentialVal(row.password);
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row.note);
     result.ciphers.push(cipher);
@@ -140,8 +140,8 @@ export function parseFirefoxCsv(textRaw: string): CiphersImportPayload {
     } catch {}
     cipher.name = val(name, '--');
     const login = cipher.login as Record<string, unknown>;
-    login.username = val(row.username);
-    login.password = val(row.password);
+    login.username = credentialVal(row.username);
+    login.password = credentialVal(row.password);
     const uri = normalizeUri(raw);
     login.uris = uri ? [{ uri, match: null }] : null;
     result.ciphers.push(cipher);
@@ -156,8 +156,8 @@ export function parseSafariCsv(textRaw: string): CiphersImportPayload {
     const cipher = makeLoginCipher();
     cipher.name = val(row.Title, '--');
     const login = cipher.login as Record<string, unknown>;
-    login.username = val(row.Username);
-    login.password = val(row.Password);
+    login.username = credentialVal(row.Username);
+    login.password = credentialVal(row.Password);
     const uri = normalizeUri(row.Url || row.URL || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     login.totp = val(row.OTPAuth);
@@ -225,8 +225,8 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
     cipher.reprompt = Number(row.reprompt ?? 0) || 0;
     applyBitwardenCustomFields(cipher, fieldLines);
     const login = cipher.login as Record<string, unknown>;
-    login.username = val(row.login_username, val(row.username));
-    login.password = val(row.login_password, val(row.password));
+    login.username = credentialVal(row.login_username, credentialVal(row.username));
+    login.password = credentialVal(row.login_password, credentialVal(row.password));
     login.totp = val(row.login_totp, val(row.totp));
     const uris = parseSerializedUris(row.login_uri || row.uri || '');
     login.uris = uris.length ? uris.map((uri) => ({ uri, match: null })) : null;
@@ -244,11 +244,11 @@ export function parseAviraCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(row.name, val(nameFromUrl(row.website), '--'));
     const login = cipher.login as Record<string, unknown>;
     login.uris = normalizeUri(row.website || '') ? [{ uri: normalizeUri(row.website || ''), match: null }] : null;
-    login.password = val(row.password);
+    login.password = credentialVal(row.password);
     if (!txt(row.username) && txt(row.secondary_username)) {
-      login.username = val(row.secondary_username);
+      login.username = credentialVal(row.secondary_username);
     } else {
-      login.username = val(row.username);
+      login.username = credentialVal(row.username);
       cipher.notes = val(row.secondary_username);
     }
     result.ciphers.push(cipher);
@@ -264,8 +264,8 @@ export function parseAvastCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(row.name, '--');
     const login = cipher.login as Record<string, unknown>;
     login.uris = normalizeUri(row.web || '') ? [{ uri: normalizeUri(row.web || ''), match: null }] : null;
-    login.password = val(row.password);
-    login.username = val(row.login);
+    login.password = credentialVal(row.password);
+    login.username = credentialVal(row.login);
     result.ciphers.push(cipher);
   }
   return result;
@@ -281,8 +281,8 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
     const login = cipher.login as Record<string, unknown>;
     const uri = normalizeUri(value?.url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
-    login.password = val(value?.pwd);
-    login.username = val(value?.loginName);
+    login.password = credentialVal(value?.pwd);
+    login.username = credentialVal(value?.loginName);
     result.ciphers.push(cipher);
   }
   for (const value of parsed.notes || []) {

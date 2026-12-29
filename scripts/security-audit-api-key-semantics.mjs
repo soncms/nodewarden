@@ -60,11 +60,10 @@ function createDb(apiKey) {
           return { results: [] };
         },
         async run() {
-          if (/INSERT INTO users\(/i.test(sql)) {
+          if (/UPDATE users SET api_key = \?/i.test(sql)) {
             state.userWrites += 1;
-            state.user.security_stamp = bindings[12];
-            state.user.api_key = bindings[24];
-            state.user.updated_at = bindings[26];
+            state.user.api_key = bindings[0];
+            state.user.updated_at = bindings[1];
           }
           if (/DELETE FROM refresh_tokens/i.test(sql)) state.refreshDeletes += 1;
           if (/INSERT INTO audit_logs/i.test(sql)) state.auditActions.push(bindings[2]);

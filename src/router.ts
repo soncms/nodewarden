@@ -101,7 +101,7 @@ async function enforceRequestBodyLimit(
   });
 }
 
-export async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+export async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext, prepareDatabase?: () => Promise<Response | null>): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
@@ -163,7 +163,7 @@ export async function handleRequest(request: Request, env: Env, ctx?: ExecutionC
       return errorResponse('Server configuration error: JWT_SECRET is not set or too weak', 500);
     }
 
-    const publicResponse = await handlePublicRoute(request, env, path, method, enforcePublicRateLimit, ctx);
+    const publicResponse = await handlePublicRoute(request, env, path, method, enforcePublicRateLimit, ctx, prepareDatabase);
     if (publicResponse) return publicResponse;
 
     const auth = new AuthService(env);
@@ -175,9 +175,10 @@ export async function handleRequest(request: Request, env: Env, ctx?: ExecutionC
     const { payload, user: currentUser } = verified;
 
     const actingDeviceId = String(payload.did || '').trim();
-    if (actingDeviceId) {
+    if (actingDeviceId || request.headers.has('X-NodeWarden-Acting-Device-Id')) {
       const nextHeaders = new Headers(request.headers);
-      nextHeaders.set('X-NodeWarden-Acting-Device-Id', actingDeviceId);
+      if (actingDeviceId) nextHeaders.set('X-NodeWarden-Acting-Device-Id', actingDeviceId);
+      else nextHeaders.delete('X-NodeWarden-Acting-Device-Id');
       request = new Request(request, { headers: nextHeaders });
     }
 

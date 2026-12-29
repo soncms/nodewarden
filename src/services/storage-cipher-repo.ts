@@ -1,3 +1,4 @@
+import { ADVANCE_UPDATED_AT_SQL } from './storage-revision-repo';
 import type { Cipher } from '../types';
 
 function normalizeOptionalId(value: unknown): string | null {
@@ -195,7 +196,7 @@ export async function bulkSoftDeleteCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET deleted_at = ?, updated_at = ?,
+         SET deleted_at = ?, updated_at = ${ADVANCE_UPDATED_AT_SQL},
              data = json_remove(data, '$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )
@@ -226,7 +227,7 @@ export async function bulkRestoreCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET deleted_at = NULL, updated_at = ?,
+         SET deleted_at = NULL, updated_at = ${ADVANCE_UPDATED_AT_SQL},
              data = json_remove(data, '$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )
@@ -342,7 +343,7 @@ export async function bulkMoveCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET folder_id = ?, updated_at = ?,
+         SET folder_id = ?, updated_at = ${ADVANCE_UPDATED_AT_SQL},
              data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )
@@ -373,7 +374,7 @@ export async function bulkArchiveCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET archived_at = ?, updated_at = ?,
+         SET archived_at = ?, updated_at = ${ADVANCE_UPDATED_AT_SQL},
              data = json_remove(data, '$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})
            AND deleted_at IS NULL
@@ -407,7 +408,7 @@ export async function bulkUnarchiveCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET archived_at = NULL, updated_at = ?,
+         SET archived_at = NULL, updated_at = ${ADVANCE_UPDATED_AT_SQL},
              data = json_remove(data, '$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )

@@ -38,6 +38,15 @@ function getHmacKey(secret: string): Promise<CryptoKey> {
   return cached;
 }
 
+// JWT NumericDate is in seconds; an expiry is exclusive.
+function isUnexpired(exp: unknown): boolean {
+  return typeof exp === 'number' && Number.isFinite(exp) && exp > Math.floor(Date.now() / 1000);
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
 // Create JWT
 export async function createJWT(payload: Omit<JWTPayload, 'iat' | 'exp' | 'iss' | 'premium' | 'email_verified' | 'amr'>, secret: string, expiresIn: number = LIMITS.auth.accessTokenTtlSeconds): Promise<string> {
   const header = { alg: 'HS256', typ: 'JWT' };
@@ -86,9 +95,8 @@ export async function verifyJWT(token: string, secret: string): Promise<JWTPaylo
 
     const payload: JWTPayload = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
     
-    // Check expiration
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!isUnexpired(payload.exp) || payload.iss !== 'nodewarden' ||
+        !nonEmptyString(payload.sub) || !nonEmptyString(payload.sstamp)) return null;
 
     return payload;
   } catch {
@@ -170,9 +178,8 @@ export async function verifyFileDownloadToken(
 
     const payload: FileDownloadClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
     
-    // Check expiration
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!isUnexpired(payload.exp) || !nonEmptyString(payload.cipherId) ||
+        !nonEmptyString(payload.attachmentId) || !nonEmptyString(payload.jti)) return null;
 
     return payload;
   } catch {
@@ -226,9 +233,8 @@ export async function verifyAttachmentUploadToken(
     if (!valid) return null;
 
     const payload: AttachmentUploadClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
-    if (!payload.userId || !payload.cipherId || !payload.attachmentId) return null;
+    if (!isUnexpired(payload.exp)) return null;
+    if (!nonEmptyString(payload.userId) || !nonEmptyString(payload.cipherId) || !nonEmptyString(payload.attachmentId)) return null;
     return payload;
   } catch {
     return null;
@@ -295,16 +301,11 @@ export async function verifySendFileDownloadToken(
 
     const payload: SendFileDownloadClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
     if (
-      typeof payload.sendId !== 'string' ||
-      typeof payload.fileId !== 'string' ||
-      typeof payload.jti !== 'string' ||
-      !payload.jti ||
-      typeof payload.exp !== 'number'
+      !nonEmptyString(payload.sendId) || !nonEmptyString(payload.fileId) || !nonEmptyString(payload.jti)
     ) {
       return null;
     }
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!isUnexpired(payload.exp)) return null;
 
     return payload;
   } catch {
@@ -358,9 +359,8 @@ export async function verifySendFileUploadToken(
     if (!valid) return null;
 
     const payload: SendFileUploadClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
-    if (!payload.userId || !payload.sendId || !payload.fileId) return null;
+    if (!isUnexpired(payload.exp)) return null;
+    if (!nonEmptyString(payload.userId) || !nonEmptyString(payload.sendId) || !nonEmptyString(payload.fileId)) return null;
     return payload;
   } catch {
     return null;
@@ -411,10 +411,9 @@ export async function verifySendAccessToken(token: string, secret: string): Prom
     if (!valid) return null;
 
     const payload: SendAccessTokenClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!isUnexpired(payload.exp)) return null;
     if (payload.typ !== 'send_access') return null;
-    if (!payload.sub) return null;
+    if (!nonEmptyString(payload.sub)) return null;
     return payload;
   } catch {
     return null;

@@ -6,8 +6,11 @@ import {
   notifyUserVaultSync,
 } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
+import { updateOwnedFolder } from '../services/storage-folder-repo';
+import { getOwnedFolderIds } from '../services/owned-folder-ids';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
+import { nextEditRevision } from '../utils/edit-revision';
 import { generateUUID } from '../utils/uuid';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
@@ -100,7 +103,7 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body.name) {
+  if (!body || typeof body.name !== 'string' || !body.name) {
     return errorResponse('Name is required', 400);
   }
 
@@ -142,12 +145,17 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!body || typeof body !== 'object' || Array.isArray(body) || (body.name !== undefined && typeof body.name !== 'string')) {
+    return errorResponse('Invalid folder', 400);
+  }
   if (body.name) {
     folder.name = body.name;
   }
-  folder.updatedAt = new Date().toISOString();
-
-  await storage.saveFolder(folder);
+  const previous = folder.updatedAt;
+  folder.updatedAt = nextEditRevision(previous);
+  if (!(await updateOwnedFolder(env.DB, folder, previous))) {
+    return errorResponse('Folder changed or was removed. Refresh and try again.', 409);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyUserFolderUpdate(env, {
@@ -169,9 +177,9 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
     return errorResponse('Folder not found', 404);
   }
 
-  await storage.clearFolderFromCiphers(userId, id);
-  await storage.deleteFolder(id, userId);
-  const revisionDate = await storage.updateRevisionDate(userId);
+  // Clear legacy cipher references and delete the folder in the same D1 batch.
+  const revisionDate = await storage.bulkDeleteFolders([id], userId);
+  if (!revisionDate) return errorResponse('Folder not found', 404);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyUserFolderDelete(env, {
     userId,
@@ -197,24 +205,19 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
     return errorResponse('Invalid JSON', 400);
   }
 
-  const ids = Array.isArray(body.ids) ? body.ids.map((id) => String(id || '').trim()).filter(Boolean) : [];
+  const ids = Array.isArray(body?.ids) ? body.ids.map((id) => String(id || '').trim()).filter(Boolean) : [];
   if (!ids.length) {
     return errorResponse('Folder ids are required', 400);
   }
 
-  const folders = (
-    await Promise.all(ids.map(async (id) => {
-      const folder = await storage.getFolderForUser(id, userId);
-      return folder;
-    }))
-  ).filter((folder): folder is Folder => !!folder);
+  const ownedIds = await getOwnedFolderIds(env.DB, userId, ids);
   const revisionDate = await storage.bulkDeleteFolders(ids, userId);
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
-    for (const folder of folders) {
+    for (const folderId of ownedIds) {
       notifyUserFolderDelete(env, {
         userId,
-        folderId: folder.id,
+        folderId,
         revisionDate,
         contextId: readActingDeviceIdentifier(request),
       });

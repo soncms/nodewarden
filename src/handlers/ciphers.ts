@@ -1,3 +1,4 @@
+import { nextEditRevision as nextCipherRevision } from '../utils/edit-revision';
 import {
   Env,
   Cipher,
@@ -14,6 +15,7 @@ import {
   PasswordHistory,
 } from '../types';
 import { StorageService } from '../services/storage';
+import { getOwnedFolderIds } from '../services/owned-folder-ids';
 import {
   notifyUserCipherCreate,
   notifyUserCipherDelete,
@@ -162,6 +164,10 @@ function normalizeCipherTimestamp(value: unknown): string | null {
 function readCipherArchivedAt(source: any, fallback: string | null = null): string | null {
   const archived = getAliasedProp(source, ['archivedAt', 'ArchivedAt', 'archivedDate', 'ArchivedDate']);
   return archived.present ? normalizeCipherTimestamp(archived.value) : fallback;
+}
+
+function staleCipherResponse(): Response {
+  return errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400);
 }
 
 function isStaleCipherUpdate(existingUpdatedAt: string, clientRevisionDate: unknown): boolean {
@@ -910,10 +916,10 @@ export async function handleGetCiphers(request: Request, env: Env, userId: strin
       : ciphers.filter(c => !c.deletedAt);
   }
 
-  const attachmentsByCipher = await storage.getAttachmentsByCipherIds(
-    filteredCiphers.map((cipher) => cipher.id)
-  );
-  const validFolderIds = new Set((await storage.getAllFolders(userId)).map((folder) => folder.id));
+  const [attachmentsByCipher, validFolderIds] = await Promise.all([
+    storage.getAttachmentsByCipherIds(filteredCiphers.map((cipher) => cipher.id)),
+    getOwnedFolderIds(env.DB, userId, filteredCiphers.map((cipher) => normalizeOptionalId(cipher.folderId))),
+  ]);
 
   // Build responses only for the current page to keep pagination cheap.
   const responseOptions = { ...cipherResponseOptionsForRequest(request), validFolderIds };
@@ -1072,7 +1078,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
 
   if (isStaleCipherUpdate(existingCipher.updatedAt, incomingRevisionDate)) {
-    return errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400);
+    return staleCipherResponse();
   }
 
   const nextType = Number(cipherData.type) || existingCipher.type;
@@ -1096,7 +1102,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     favorite: cipherData.favorite ?? existingCipher.favorite,
     reprompt: cipherData.reprompt ?? existingCipher.reprompt,
     createdAt: existingCipher.createdAt,
-    updatedAt: preserveRevisionDate ? existingCipher.updatedAt : new Date(Math.max(Date.now(), Date.parse(existingCipher.updatedAt) + 1)).toISOString(),
+    updatedAt: preserveRevisionDate ? existingCipher.updatedAt : nextCipherRevision(existingCipher.updatedAt),
     archivedAt: readCipherArchivedAt(cipherData, existingCipher.archivedAt ?? null),
     deletedAt: existingCipher.deletedAt,
   };
@@ -1134,7 +1140,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
 
   if (!(await storage.updateCipherIfUnchanged(cipher, existingCipher.updatedAt))) {
-    return errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400);
+    return staleCipherResponse();
   }
   // Rejected updates must not modify attachment metadata either.
   await syncIncomingAttachmentMetadata(storage, cipher.id, cipherData);
@@ -1158,11 +1164,12 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
     return errorResponse('Cipher not found', 404);
   }
 
+  const previousRevision = cipher.updatedAt;
   // Soft delete
-  cipher.deletedAt = new Date().toISOString();
+  cipher.deletedAt = nextCipherRevision(previousRevision);
   cipher.updatedAt = cipher.deletedAt;
   syncCipherComputedAliases(cipher);
-  await storage.saveCipher(cipher);
+  if (!(await storage.updateCipherIfUnchanged(cipher, previousRevision))) return staleCipherResponse();
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
@@ -1239,10 +1246,11 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
     return errorResponse('Cipher not found', 404);
   }
 
+  const previousRevision = cipher.updatedAt;
   cipher.deletedAt = null;
-  cipher.updatedAt = new Date().toISOString();
+  cipher.updatedAt = nextCipherRevision(previousRevision);
   syncCipherComputedAliases(cipher);
-  await storage.saveCipher(cipher);
+  if (!(await storage.updateCipherIfUnchanged(cipher, previousRevision))) return staleCipherResponse();
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -1268,6 +1276,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     return errorResponse('Invalid JSON', 400);
   }
 
+  const previousRevision = cipher.updatedAt;
   if (body.folderId !== undefined) {
     const folderId = normalizeOptionalId(body.folderId);
     if (folderId) {
@@ -1279,10 +1288,10 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   if (body.favorite !== undefined) {
     cipher.favorite = body.favorite;
   }
-  cipher.updatedAt = new Date().toISOString();
+  cipher.updatedAt = nextCipherRevision(previousRevision);
   syncCipherComputedAliases(cipher);
 
-  await storage.saveCipher(cipher);
+  if (!(await storage.updateCipherIfUnchanged(cipher, previousRevision))) return staleCipherResponse();
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -1356,10 +1365,11 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
     return errorResponse('Cannot archive a deleted cipher', 400);
   }
 
-  cipher.archivedAt = new Date().toISOString();
+  const previousRevision = cipher.updatedAt;
+  cipher.archivedAt = nextCipherRevision(previousRevision);
   cipher.updatedAt = cipher.archivedAt;
   normalizeCipherForStorage(cipher);
-  await storage.saveCipher(cipher);
+  if (!(await storage.updateCipherIfUnchanged(cipher, previousRevision))) return staleCipherResponse();
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -1379,10 +1389,11 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
     return errorResponse('Cipher not found', 404);
   }
 
+  const previousRevision = cipher.updatedAt;
   cipher.archivedAt = null;
-  cipher.updatedAt = new Date().toISOString();
+  cipher.updatedAt = nextCipherRevision(previousRevision);
   normalizeCipherForStorage(cipher);
-  await storage.saveCipher(cipher);
+  if (!(await storage.updateCipherIfUnchanged(cipher, previousRevision))) return staleCipherResponse();
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
 

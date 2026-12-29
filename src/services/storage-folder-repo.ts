@@ -1,3 +1,4 @@
+import { ADVANCE_UPDATED_AT_SQL } from './storage-revision-repo';
 import type { Folder } from '../types';
 
 function mapFolderRow(row: any): Folder {
@@ -38,6 +39,12 @@ export async function saveFolder(db: D1Database, folder: Folder): Promise<void> 
     .run();
 }
 
+export async function updateOwnedFolder(db: D1Database, folder: Folder, previousRevision: string): Promise<boolean> {
+  const updated = await db.prepare('UPDATE folders SET name = ?, updated_at = ? WHERE user_id = ? AND id = ? AND updated_at = ?')
+    .bind(folder.name, folder.updatedAt, folder.userId, folder.id, previousRevision).run();
+  return updated.meta.changes === 1;
+}
+
 export async function deleteFolder(db: D1Database, id: string, userId: string): Promise<void> {
   await db.prepare('DELETE FROM folders WHERE id = ? AND user_id = ?').bind(id, userId).run();
 }
@@ -51,7 +58,7 @@ export async function clearFolderFromCiphers(
   await db
     .prepare(
       `UPDATE ciphers
-       SET folder_id = NULL, updated_at = ?,
+       SET folder_id = NULL, updated_at = ${ADVANCE_UPDATED_AT_SQL},
            data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
        WHERE user_id = ?
          AND (
@@ -68,37 +75,30 @@ export async function bulkDeleteFolders(
   db: D1Database,
   userId: string,
   ids: string[],
-  sqlChunkSize: (fixedBindCount: number, bindCountPerItem?: number) => number,
   updateRevisionDate: (userId: string) => Promise<string>
 ): Promise<string | null> {
   const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
   if (!uniqueIds.length) return null;
 
   const now = new Date().toISOString();
-  // Each folder ID is bound in all three compatibility predicates below.
-  const chunkSize = sqlChunkSize(2, 3);
+  // Use one materialized ID list per bounded chunk instead of expanding
+  // each ID into three placeholders and rescanning all legacy cipher JSON
+  // after every 32 folders. Both statements stay inside one D1 transaction.
+  const chunkSize = 500;
   const statements: D1PreparedStatement[] = [];
-
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
-    const placeholders = chunk.map(() => '?').join(',');
+    const idsJson = JSON.stringify(uniqueIds.slice(i, i + chunkSize));
     statements.push(
       db.prepare(
-        `UPDATE ciphers
-         SET folder_id = NULL, updated_at = ?,
+        `WITH wanted(id) AS MATERIALIZED (SELECT value FROM json_each(?))
+         UPDATE ciphers SET folder_id = NULL, updated_at = ${ADVANCE_UPDATED_AT_SQL},
              data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
-         WHERE user_id = ?
-           AND (
-             folder_id IN (${placeholders})
-             OR json_extract(data, '$.folderId') IN (${placeholders})
-             OR json_extract(data, '$.folder_id') IN (${placeholders})
-           )`
-      )
-      .bind(now, userId, ...chunk, ...chunk, ...chunk)
-    );
-    statements.push(
-      db.prepare(`DELETE FROM folders WHERE user_id = ? AND id IN (${placeholders})`)
-        .bind(userId, ...chunk)
+         WHERE user_id = ? AND (folder_id IN (SELECT id FROM wanted)
+           OR json_extract(data, '$.folderId') IN (SELECT id FROM wanted)
+           OR json_extract(data, '$.folder_id') IN (SELECT id FROM wanted))`
+      ).bind(idsJson, now, userId),
+      db.prepare('DELETE FROM folders WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))')
+        .bind(userId, idsJson)
     );
   }
 

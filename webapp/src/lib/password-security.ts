@@ -2,6 +2,7 @@ import type { Cipher } from '@/lib/types';
 
 const PWNED_PASSWORDS_RANGE_URL = 'https://api.pwnedpasswords.com/range/';
 const MAX_CONCURRENT_BREACH_CHECKS = 5;
+const MAX_CONCURRENT_LOCAL_HASHES = 16;
 const COMMON_PASSWORDS = new Set([
   'password', 'password1', '123456', '12345678', '123456789', 'qwerty', 'abc123', 'letmein', 'welcome', 'iloveyou', 'admin', 'changeme',
 ]);
@@ -30,7 +31,6 @@ export interface PasswordSecurityReport {
 
 type Candidate = {
   cipherId: string;
-  name: string;
   hash: string;
   weak: boolean;
 };
@@ -169,17 +169,24 @@ export async function inspectVaultPasswordSecurity(
 ): Promise<PasswordSecurityReport> {
   throwIfAborted(signal);
   const eligible = ciphers.filter(isEligibleCipher);
-  const candidates: Candidate[] = await Promise.all(eligible.map(async (cipher) => {
-    throwIfAborted(signal);
-    const password = String(cipher.login?.decPassword || '');
-    const username = String(cipher.login?.decUsername || '');
-    return {
-      cipherId: cipher.id,
-      name: String(cipher.decName || cipher.name || ''),
-      hash: await sha1Password(password),
-      weak: isWeakPassword(password, username),
-    };
-  }));
+  // Reused credentials need one local digest, but weakness remains per login
+  // (it also depends on the username). Drop the temporary plaintext index before I/O.
+  const candidates: Candidate[] = await (async () => {
+    const digests = new Map<string, Promise<string>>();
+    return mapWithConcurrency(eligible, MAX_CONCURRENT_LOCAL_HASHES, async (cipher) => {
+      const password = String(cipher.login?.decPassword || '');
+      let digest = digests.get(password);
+      if (!digest) {
+        digest = sha1Password(password);
+        digests.set(password, digest);
+      }
+      return {
+        cipherId: cipher.id,
+        hash: await digest,
+        weak: isWeakPassword(password, String(cipher.login?.decUsername || '')),
+      };
+    }, signal);
+  })();
   const candidatesByHash = new Map<string, Candidate[]>();
   for (const candidate of candidates) {
     const group = candidatesByHash.get(candidate.hash) || [];

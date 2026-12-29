@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { createSqliteD1 } from './helpers/sqlite-d1';
+import { handlePublicRoute } from '../src/router-public';
 import { StorageService } from '../src/services/storage';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
 import { handlePublicUploadAttachment } from '../src/handlers/attachments';
@@ -185,9 +188,14 @@ test('sync canonicalizes stored login aliases and reports passkey-only two-step 
 test('direct attachment upload preserves the revision from metadata creation for a subsequent cipher save', async (ctx) => {
   const f = await fixture(ctx);
   f.env.JWT_SECRET = 'synthetic-attachment-test-secret-for-signing';
-  f.env.ATTACHMENTS.get = async () => null;
+  f.env.ATTACHMENTS.get = async () => { throw new Error('Unnecessary GET in R2 upload'); };
   let uploaded = '';
-  f.env.ATTACHMENTS.put = async (_path: string, body: ReadableStream) => { uploaded = await new Response(body).text(); };
+  f.env.ATTACHMENTS.put = async (_path: string, body: ReadableStream, options: { onlyIf: Headers }) => {
+    assert.equal(options.onlyIf.get('If-None-Match'), '*');
+    if (uploaded) return null;
+    uploaded = await new Response(body).text();
+    return { size: uploaded.length };
+  };
   const path = `/api/ciphers/${id}`;
   const created = await f.route(`${path}/attachment/v2`, 'POST', { fileName: f.attachment.fileName, key: await encrypt('key'), fileSize: 7 });
   assert.equal(created.status, 200);
@@ -198,6 +206,11 @@ test('direct attachment upload preserves the revision from metadata creation for
     method: 'PUT', body: 'payload', headers: { 'Content-Length': '7' },
   }), f.env, id, metadata.attachmentId);
   assert.equal(upload.status, 201);
+  assert.equal(uploaded, 'payload');
+  const duplicate = await handlePublicUploadAttachment(new Request(metadata.url, {
+    method: 'PUT', body: 'another', headers: { 'Content-Length': '7' },
+  }), f.env, id, metadata.attachmentId);
+  assert.equal(duplicate.status, 409);
   assert.equal(uploaded, 'payload');
   assert.equal((await f.storage.getCipherForUser(id, owner))?.updatedAt, lastKnownRevisionDate);
   assert.equal((await f.route(path, 'PUT', { name: await encrypt('Changed'), lastKnownRevisionDate })).status, 200);
@@ -478,4 +491,171 @@ test('automatic item-key repair preserves linked metadata and the intentional re
   assert.equal(await decryptStr(saved.name, itemEnc, itemMac), 'Initial title');
   assert.equal(await decryptStr(saved.fields![0].name!, itemEnc, itemMac), 'Linked username');
   assert.equal('lastKnownRevisionDate' in saved, false);
+});
+
+for (const endpoint of ['partial', 'delete', 'restore', 'archive', 'unarchive']) {
+  test(`a delayed ${endpoint} cannot recreate a permanently deleted cipher`, async (ctx) => {
+    const f = await fixture(ctx);
+    const get = StorageService.prototype.getCipherForUser;
+    ctx.mock.method(StorageService.prototype, 'getCipherForUser', async function (this: StorageService, ...args: [string, string]) {
+      const cipher = await get.apply(this, args);
+      await f.storage.deleteCipher(id, owner);
+      return cipher;
+    });
+    assert.equal((await f.route(`/api/ciphers/${id}/${endpoint}`, 'PUT', { favorite: true })).status, 400);
+    assert.equal(await f.storage.getCipher(id), null);
+    assert.equal(f.notifications.length, 0);
+  });
+}
+
+test('rejected import validates all ciphers before persisting any folders or ciphers', async (ctx) => {
+  const f = await fixture(ctx);
+  const firstBatch = Array(200).fill({ name: f.base.name, type: 1 });
+  for (const invalid of [{ name: 'not encrypted' }, { fields: [null] }, { reprompt: {} }, { Key: [] }, { type: {} }]) {
+    const response = await f.route('/api/ciphers/import', 'POST', {
+      folders: [{ name: f.base.name }],
+      ciphers: [...firstBatch, { name: f.base.name, ...invalid }],
+      folderRelationships: [{ key: 0, value: 0 }],
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await f.storage.getAllFolders(owner)).length, 0);
+    assert.equal((await f.storage.getAllCiphers(owner)).length, 1);
+    assert.equal(f.notifications.length, 0);
+  }
+});
+
+test('import uses new folder relationships and accepts only existing owned folder IDs', async (ctx) => {
+  const f = await fixture(ctx);
+  const folder = (userId: string, id: string) => ({ id, userId, name: f.base.name, createdAt: revision, updatedAt: revision });
+  await f.storage.saveFolder(folder(owner, 'owned'));
+  await f.storage.saveFolder(folder(otherOwner, 'other'));
+  const response = await f.route('/api/ciphers/import', 'POST', {
+    folders: [{ name: f.base.name }],
+    ciphers: [null, 'owned', 'other'].map((folderId) => ({ name: f.base.name, type: 1, folderId })),
+    folderRelationships: [{ key: 0, value: 0 }],
+  });
+  assert.equal(response.status, 200);
+  const folderIds = (await f.storage.getAllFolders(owner)).map(({ id }) => id);
+  assert.equal(folderIds.length, 2);
+  const imported = (await f.storage.getAllCiphers(owner)).filter((cipher) => cipher.id !== id);
+  assert.equal(imported.length, 3);
+  assert.deepEqual(new Set(imported.map((cipher) => cipher.folderId)), new Set([...folderIds, null]));
+});
+
+test('bulk folder deletion performs one read for 250 IDs and preserves other accounts’ folders', async (ctx) => {
+  const f = await fixture(ctx);
+  const ids = Array.from({ length: 250 }, (_, i) => 'f' + i);
+  for (const folderId of ids) {
+    await f.storage.saveFolder({ id: folderId, userId: folderId === 'f249' ? otherOwner : owner,
+      name: f.base.name, createdAt: revision, updatedAt: revision });
+  }
+  let ownedFolderReads = 0;
+  const prepare = f.env.DB.prepare.bind(f.env.DB);
+  ctx.mock.method(f.env.DB, 'prepare', (sql: string) => {
+    if (/SELECT\b.*\b(?:FROM|JOIN) folders\b/i.test(sql)) ownedFolderReads++;
+    return prepare(sql);
+  });
+  const response = await f.route('/api/folders/delete', 'POST', { ids: [...ids, ids[0]] });
+  assert.equal(response.status, 204);
+  assert.equal(ownedFolderReads, 1);
+  assert.equal((await f.storage.getAllFolders(owner)).length, 0);
+  assert.deepEqual((await f.storage.getAllFolders(otherOwner)).map(({ id }) => id), ['f249']);
+});
+
+test('attachment metadata with invalid size or missing token configuration leaves no reserved file', async (ctx) => {
+  const f = await fixture(ctx);
+  const create = (fileSize: unknown) => f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
+    fileName: f.attachment.fileName, key: f.base.name, fileSize,
+  });
+  assert.equal((await create(7)).status, 500);
+  f.env.JWT_SECRET = 'synthetic-attachment-test-secret-for-signing';
+  assert.equal((await create(-1)).status, 400);
+  assert.equal((await create(2.5)).status, 400);
+  assert.equal((await create(100 * 1024 * 1024 + 1)).status, 413);
+  assert.deepEqual(await f.storage.getAttachmentsByCipher(id), []);
+  assert.equal((await f.storage.getCipherForUser(id, owner))?.updatedAt, revision);
+});
+
+test('KV attachment duplicate exits after cancelling old stream without buffering or overwriting', async (ctx) => {
+  const f = await fixture(ctx);
+  delete f.env.ATTACHMENTS;
+  let cancelled = false;
+  f.env.ATTACHMENTS_KV = {
+    get: async (_key: string, type: string) => {
+      assert.equal(type, 'stream');
+      return new ReadableStream({ cancel() { cancelled = true; } });
+    },
+    put: async () => assert.fail('existing KV blob must not be overwritten'),
+  };
+  f.env.JWT_SECRET = 'synthetic-attachment-test-secret-for-signing';
+  const metadata = await (await f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
+    fileName: f.attachment.fileName, key: f.base.name, fileSize: 7,
+  })).json() as any;
+  const response = await handlePublicUploadAttachment(new Request(metadata.url, {
+    method: 'PUT', body: 'another', headers: { 'Content-Length': '7' },
+  }), f.env, id, metadata.attachmentId);
+  assert.equal(response.status, 409);
+  assert.equal(cancelled, true);
+});
+
+test('invalid multipart uploads return 400 without writing an attachment', async (ctx) => {
+  const f = await fixture(ctx);
+  f.env.JWT_SECRET = 'synthetic-attachment-test-secret-for-signing';
+  const metadata = await (await f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
+    fileName: f.attachment.fileName, key: f.base.name, fileSize: 7,
+  })).json() as any;
+  const onlyText = new FormData();
+  onlyText.set('data', 'not a file');
+  for (const request of [
+    new Request(metadata.url, { method: 'POST', body: onlyText }),
+    new Request(metadata.url, { method: 'POST', headers: { 'Content-Type': 'multipart/form-data' }, body: '' }),
+  ]) {
+    assert.equal((await handlePublicUploadAttachment(request, f.env, id, metadata.attachmentId)).status, 400);
+  }
+});
+
+test('last allowed File Send URL downloads once without permitting a new reservation', async (ctx) => {
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(async () => { await new Promise((resolve) => setImmediate(resolve)); sqlite.close(); });
+  sqlite.exec(readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'));
+  sqlite.prepare(`INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,
+    security_stamp,created_at,updated_at) VALUES(?, ?, 'unused', 'unused', 0, 600000, 's', ?, ?)`)
+    .run(owner, 'owner@example.test', revision, revision);
+  const { db } = createSqliteD1(sqlite);
+  const env = {
+    DB: db, JWT_SECRET: 'synthetic-send-test-secret-long-enough-for-signing',
+    NOTIFICATIONS_HUB: { idFromName: (name: string) => name,
+      get: () => ({ fetch: async () => new Response(null, { status: 204 }) }) },
+    ATTACHMENTS: { get: async () => ({ body: new Response('bytes').body, size: 5 }) },
+  } as any;
+  const storage = new StorageService(env.DB);
+  const future = new Date(Date.now() + 3600000).toISOString();
+  await storage.saveSend({
+    id, userId: owner, type: 1, name: 'file', notes: null,
+    data: JSON.stringify({ id: attachmentId, fileName: 'file' }), key: 'test',
+    passwordHash: null, passwordSalt: null, passwordIterations: null,
+    authType: 2, emails: null, maxAccessCount: 1, accessCount: 0, disabled: false,
+    hideEmail: true, createdAt: revision, updatedAt: revision, deletionDate: future, expirationDate: null,
+  });
+  const run = async (url: string, method: string) => {
+    const request = new Request(new URL(url, 'https://vault.example.test'), { method });
+    const result = await handlePublicRoute(request, env, new URL(request.url).pathname, method, async () => null);
+    assert.ok(result);
+    return result;
+  };
+  const access = () => run(`/api/sends/${id}/access/file/${attachmentId}`, 'POST');
+  const first = await access();
+  assert.equal(first.status, 200);
+  const { url } = await first.json() as { url: string };
+  assert.equal((await storage.getSend(id))?.accessCount, 1);
+  assert.equal((await access()).status, 404);
+  sqlite.prepare('UPDATE sends SET disabled = 1 WHERE id = ?').run(id);
+  assert.equal((await run(url, 'GET')).status, 404);
+  sqlite.prepare('UPDATE sends SET disabled = 0, expiration_date = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', id);
+  assert.equal((await run(url, 'GET')).status, 404);
+  sqlite.prepare('UPDATE sends SET expiration_date = NULL WHERE id = ?').run(id);
+  const bytes = await run(url, 'GET');
+  assert.equal(bytes.status, 200);
+  assert.equal(await bytes.text(), 'bytes');
+  assert.equal((await run(url, 'GET')).status, 401);
 });

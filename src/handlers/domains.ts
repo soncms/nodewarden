@@ -21,14 +21,14 @@ function firstPresent(payload: Record<string, unknown>, keys: string[]): unknown
   return undefined;
 }
 
-async function readPayload(request: Request): Promise<Record<string, unknown>> {
+async function readPayload(request: Request): Promise<Record<string, unknown> | null> {
   try {
     const parsed = await request.json();
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? parsed as Record<string, unknown>
-      : {};
+      : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -45,6 +45,7 @@ export async function handleGetDomains(env: Env, userId: string): Promise<Respon
 export async function handleUpdateDomains(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB);
   const payload = await readPayload(request);
+  if (!payload) return errorResponse('Invalid domain settings JSON', 400);
   const current = await storage.getUserDomainSettings(userId);
   const equivalentDomainsRaw = firstPresent(payload, [
     'equivalentDomains',
@@ -73,13 +74,5 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
 
   await storage.saveUserDomainSettings(userId, equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains);
 
-  const settings = await storage.getUserDomainSettings(userId);
-  if (!settings) {
-    return errorResponse('Domain settings unavailable', 500);
-  }
-  return jsonResponse(buildDomainsResponse(
-    settings.equivalentDomains,
-    settings.customEquivalentDomains,
-    settings.excludedGlobalEquivalentDomains
-  ));
+  return jsonResponse(buildDomainsResponse(equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains));
 }

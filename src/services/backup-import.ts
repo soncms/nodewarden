@@ -1,5 +1,7 @@
+import { LEGACY_RUNNER_LOCK_KEY, RESTORE_GATE_CONFIG_KEY, withExclusiveRestore } from './backup-restore-gate';
+import type { AttachmentReadSpec } from './backup-attachment-prefetch';
 import type { Env, User } from '../types';
-import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobStorageKind, putBlobObject } from './blob-store';
+import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobStorageKind, getBlobObject, putBlobObject } from './blob-store';
 import { BACKUP_SETTINGS_CONFIG_KEY, normalizeImportedBackupSettingsValue } from './backup-config';
 import { YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY } from './yubico-config';
 import {
@@ -143,8 +145,16 @@ async function validateShadowTableCounts(
   }));
 }
 
-async function swapShadowTablesIntoPlace(db: D1Database): Promise<void> {
+async function swapShadowTablesIntoPlace(db: D1Database, replaceExisting: boolean): Promise<void> {
   const statements: D1PreparedStatement[] = [];
+  if (!replaceExisting) {
+    // Run the freshness check inside the SAME atomic batch as deletion. We
+    // already own this unique key: an intervening vault write causes this INSERT
+    // to fail, rolling back the whole batch rather than deleting the new data.
+    statements.push(db.prepare(
+      'INSERT INTO config(key, value) SELECT ?, ? WHERE EXISTS(SELECT 1 FROM ciphers) OR EXISTS(SELECT 1 FROM folders) OR EXISTS(SELECT 1 FROM attachments) OR EXISTS(SELECT 1 FROM sends)'
+    ).bind(RESTORE_GATE_CONFIG_KEY, 'freshness-guard'));
+  }
   // Commit by replacing live table contents from validated shadow tables.
   // This avoids D1 schema-rename edge cases while keeping current data intact
   // until the final batch succeeds.
@@ -154,7 +164,14 @@ async function swapShadowTablesIntoPlace(db: D1Database): Promise<void> {
   for (const table of BACKUP_TABLES) {
     statements.push(db.prepare(`INSERT INTO ${table} SELECT * FROM ${shadowTableName(table)}`));
   }
-  await db.batch(statements);
+  try {
+    await db.batch(statements);
+  } catch (error) {
+    if (!replaceExisting && error instanceof Error && /unique constraint failed:\s*config\.key\b/i.test(error.message)) {
+      throw new Error('Backup import requires a fresh instance; vault data changed while staging');
+    }
+    throw error;
+  }
 }
 
 async function ensureImportTargetIsFresh(db: D1Database): Promise<void> {
@@ -179,8 +196,7 @@ function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[]
     'DELETE FROM domain_settings',
     'DELETE FROM user_revisions',
     'DELETE FROM users',
-    'DELETE FROM config',
-  ].map((sql) => db.prepare(sql));
+  ].map((sql) => db.prepare(sql)).concat(db.prepare('DELETE FROM config WHERE key <> ?').bind(RESTORE_GATE_CONFIG_KEY));
 }
 
 async function collectCurrentBlobKeys(db: D1Database): Promise<Set<string>> {
@@ -226,6 +242,7 @@ interface AttachmentRestoreResult {
 }
 
 interface RemoteAttachmentSource {
+  prepare?(entries: AttachmentReadSpec[]): void;
   loadAttachment(blobName: string): Promise<Uint8Array | null>;
 }
 
@@ -276,7 +293,7 @@ async function prepareImportedConfigRows(
   userRows: SqlRow[]
 ): Promise<SqlRow[]> {
   let nextConfigRows = cloneRows(configRows || []).filter(
-    (row) => String(row.key || '').trim() !== YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY
+    (row) => ![YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY, LEGACY_RUNNER_LOCK_KEY, RESTORE_GATE_CONFIG_KEY].includes(String(row.key || '').trim())
   );
   const rawBackupSettings = nextConfigRows.find((row) => String(row.key || '').trim() === BACKUP_SETTINGS_CONFIG_KEY);
   const normalizedBackupSettings = await normalizeImportedBackupSettingsValue(
@@ -425,7 +442,48 @@ async function runInsertBatch(db: D1Database, table: string, statements: D1Prepa
   }
 }
 
-async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record<string, Uint8Array>): Promise<AttachmentRestoreResult> {
+// Existing live object keys are not versioned. Refuse to overwrite a different
+// live ciphertext before D1 commits. Compare the stored object as a stream so
+// we need no second full-size copy. A missing/erroring live object is not proof
+// that the caller may overwrite it.
+async function requireIdenticalLiveBlob(env: Env, key: string, bytes: Uint8Array): Promise<void> {
+  const object = await getBlobObject(env, key);
+  const reader = object?.body?.getReader();
+  const conflict = () => new Error('Restore conflicts with an existing attachment. Restore to a fresh instance with separate blob storage.');
+  if (!reader) throw conflict();
+  let offset = 0;
+  try {
+    if (object?.size !== bytes.byteLength) throw conflict();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (offset + value.byteLength > bytes.byteLength) throw conflict();
+      for (let i = 0; i < value.byteLength; i++) {
+        if (value[i] !== bytes[offset + i]) throw conflict();
+      }
+      offset += value.byteLength;
+    }
+    if (offset !== bytes.byteLength) throw conflict();
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// A skipped incoming row is normally reported as a partial restore. If the row
+// matches a live object, that would silently delete its live DB pointer and
+// then garbage-collect its bytes. Fail the replacement instead.
+function assertNoLiveAttachmentsSkipped(original: SqlRow[], kept: SqlRow[], liveKeys: Set<string>): void {
+  if (!liveKeys.size || original.length === kept.length) return;
+  const keep = new Set(kept.map(attachmentRowKey));
+  if (original.some((row) => liveKeys.has(attachmentRowKey(row)) && !keep.has(attachmentRowKey(row)))) {
+    throw new Error('Restore skipped an existing attachment. Restore to a fresh instance with separate blob storage.');
+  }
+}
+
+async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record<string, Uint8Array>, liveKeys: Set<string>): Promise<AttachmentRestoreResult> {
   const restoredAttachments: SqlRow[] = [];
   const skippedItems: BackupImportSkipSummary['items'] = [];
 
@@ -443,8 +501,14 @@ async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record
       });
       continue;
     }
+    const objectKey = getAttachmentObjectKey(cipherId, attachmentId);
+    if (liveKeys.has(objectKey)) {
+      await requireIdenticalLiveBlob(env, objectKey, bytes);
+      restoredAttachments.push(row);
+      continue;
+    }
     try {
-      await putBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId), bytes, {
+      await putBlobObject(env, objectKey, bytes, {
         size: bytes.byteLength,
         contentType: 'application/octet-stream',
       });
@@ -561,13 +625,23 @@ async function restoreRemoteAttachmentFiles(
   env: Env,
   payload: BackupPayload,
   files: Record<string, Uint8Array>,
-  source: RemoteAttachmentSource
+  source: RemoteAttachmentSource,
+  liveKeys: Set<string>
 ): Promise<{
   imported: number;
   skipped: BackupImportSkipSummary;
   restoredAttachments: SqlRow[];
 }> {
   const manifestLookup = buildAttachmentBlobLookup(payload.manifest);
+  if (source.prepare) {
+    const plan: AttachmentReadSpec[] = [];
+    for (const row of payload.db.attachments) {
+      const key = attachmentRowKey(row);
+      const ref = manifestLookup.get(key);
+      if (ref && !files[`attachments/${key}.bin`]) plan.push(ref);
+    }
+    source.prepare(plan);
+  }
   const restoredAttachments: SqlRow[] = [];
   const skippedItems: BackupImportSkipSummary['items'] = [];
 
@@ -593,8 +667,19 @@ async function restoreRemoteAttachmentFiles(
       });
       continue;
     }
+    // Legacy zero-length metadata may mean "unknown"; do not commit a
+    // truncated remote object when this archive records a positive length.
+    if (!files[inlinePath] && ref && ref.sizeBytes > 0 && bytes.byteLength !== ref.sizeBytes) {
+      throw new Error('Remote backup attachment size does not match the manifest');
+    }
+    const objectKey = getAttachmentObjectKey(cipherId, attachmentId);
+    if (liveKeys.has(objectKey)) {
+      await requireIdenticalLiveBlob(env, objectKey, bytes);
+      restoredAttachments.push(row);
+      continue;
+    }
     try {
-      await putBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId), bytes, {
+      await putBlobObject(env, objectKey, bytes, {
         size: bytes.byteLength,
         contentType: 'application/octet-stream',
       });
@@ -699,17 +784,22 @@ export async function importBackupArchiveBytes(
   progress?: BackupRestoreProgressReporter,
   fileName: string = 'nodewarden_backup.zip'
 ): Promise<BackupImportExecutionResult> {
+  return withExclusiveRestore(env.DB, () => importBackupArchiveBytesLocked(archiveBytes, env, actorUserId, replaceExisting, progress, fileName));
+}
+
+async function importBackupArchiveBytesLocked(
+  archiveBytes: Uint8Array,
+  env: Env,
+  actorUserId: string,
+  replaceExisting: boolean,
+  progress?: BackupRestoreProgressReporter,
+  fileName: string = 'nodewarden_backup.zip'
+): Promise<BackupImportExecutionResult> {
   const parsed = parseBackupArchive(archiveBytes);
   validateBackupPayloadContents(parsed.payload, parsed.files);
   const prepared = prepareImportPayloadForTarget(env, parsed.payload, parsed.files);
 
-  try {
-    await ensureImportTargetIsFresh(env.DB);
-  } catch (error) {
-    if (!replaceExisting) {
-      throw error instanceof Error ? error : new Error('Backup import requires a fresh instance');
-    }
-  }
+  if (!replaceExisting) await ensureImportTargetIsFresh(env.DB);
 
   await resetRestoreArtifacts(env.DB);
   const previousBlobKeys = replaceExisting ? await collectCurrentBlobKeys(env.DB) : new Set<string>();
@@ -751,7 +841,8 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_files_detail',
       replaceExisting,
     });
-    const restored = await restoreBlobFiles(env, db, parsed.files);
+    const restored = await restoreBlobFiles(env, db, parsed.files, previousBlobKeys);
+    assertNoLiveAttachmentsSkipped(parsed.payload.db.attachments, restored.restoredAttachments, previousBlobKeys);
     const restoredAttachmentKeys = new Set((restored.restoredAttachments || []).map(attachmentRowKey));
     const failedRestoreRows = (db.attachments || []).filter((row) => !restoredAttachmentKeys.has(attachmentRowKey(row)));
     await removeAttachmentRows(env.DB, failedRestoreRows, true).catch(() => undefined);
@@ -773,7 +864,7 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_finalize_detail',
       replaceExisting,
     });
-    await swapShadowTablesIntoPlace(env.DB);
+    await swapShadowTablesIntoPlace(env.DB, replaceExisting);
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     if (replaceExisting && previousBlobKeys.size) {
       const nextBlobKeys = await collectCurrentBlobKeys(env.DB).catch(() => null);
@@ -840,17 +931,23 @@ export async function importRemoteBackupArchiveBytes(
   progress?: BackupRestoreProgressReporter,
   fileName: string = 'nodewarden_backup.zip'
 ): Promise<BackupImportExecutionResult> {
+  return withExclusiveRestore(env.DB, () => importRemoteBackupArchiveBytesLocked(archiveBytes, env, actorUserId, replaceExisting, source, progress, fileName));
+}
+
+async function importRemoteBackupArchiveBytesLocked(
+  archiveBytes: Uint8Array,
+  env: Env,
+  actorUserId: string,
+  replaceExisting: boolean,
+  source: RemoteAttachmentSource,
+  progress?: BackupRestoreProgressReporter,
+  fileName: string = 'nodewarden_backup.zip'
+): Promise<BackupImportExecutionResult> {
   const parsed = parseBackupArchive(archiveBytes, { allowExternalAttachmentBlobs: true });
   const preparedRemote = await prepareRemoteAttachmentPayload(env, parsed.payload, parsed.files, source);
   validateBackupPayloadContents(preparedRemote.payload, parsed.files, { allowExternalAttachmentBlobs: true });
 
-  try {
-    await ensureImportTargetIsFresh(env.DB);
-  } catch (error) {
-    if (!replaceExisting) {
-      throw error instanceof Error ? error : new Error('Backup import requires a fresh instance');
-    }
-  }
+  if (!replaceExisting) await ensureImportTargetIsFresh(env.DB);
 
   await resetRestoreArtifacts(env.DB);
   const previousBlobKeys = replaceExisting ? await collectCurrentBlobKeys(env.DB) : new Set<string>();
@@ -892,7 +989,8 @@ export async function importRemoteBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_remote_files_detail',
       replaceExisting,
     });
-    const restored = await restoreRemoteAttachmentFiles(env, preparedRemote.payload, parsed.files, source);
+    const restored = await restoreRemoteAttachmentFiles(env, preparedRemote.payload, parsed.files, source, previousBlobKeys);
+    assertNoLiveAttachmentsSkipped(parsed.payload.db.attachments, restored.restoredAttachments, previousBlobKeys);
     const restoredAttachmentKeys = new Set((restored.restoredAttachments || []).map(attachmentRowKey));
     const failedRestoreRows = (db.attachments || []).filter((row) => !restoredAttachmentKeys.has(attachmentRowKey(row)));
     await removeAttachmentRows(env.DB, failedRestoreRows, true).catch(() => undefined);
@@ -914,7 +1012,7 @@ export async function importRemoteBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_remote_finalize_detail',
       replaceExisting,
     });
-    await swapShadowTablesIntoPlace(env.DB);
+    await swapShadowTablesIntoPlace(env.DB, replaceExisting);
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
 
     if (replaceExisting && previousBlobKeys.size) {

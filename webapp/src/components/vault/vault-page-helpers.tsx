@@ -352,12 +352,11 @@ export function buildCipherDuplicateSignature(cipher: Cipher): string {
           username: valueOrFallback(cipher.login.decUsername ?? cipher.login.username),
           password: valueOrFallback(cipher.login.decPassword ?? cipher.login.password),
           totp: valueOrFallback(cipher.login.decTotp ?? cipher.login.totp),
+          legacyUri: valueOrFallback(cipher.login.uri),
+          autofillOnPageLoad: cipher.login.autofillOnPageLoad ?? null,
           uris: (cipher.login.uris || []).map((uri) => ({
             uri: valueOrFallback(uri.decUri ?? uri.uri),
             match: uri.match ?? null,
-          })),
-          fido2Credentials: (cipher.login.fido2Credentials || []).map((credential) => ({
-            creationDate: valueOrFallback(credential.creationDate),
           })),
         }
       : null,
@@ -462,7 +461,13 @@ export function buildCipherDuplicateSignature(cipher: Cipher): string {
 }
 
 export function buildCipherDuplicateSignatures(cipher: Cipher, mode: DuplicateDetectionMode): string[] {
-  if (mode === 'exact') return [buildCipherDuplicateSignature(cipher)];
+  if (cipher.unresolved) return [];
+  if (mode === 'exact') {
+    // Metadata cannot prove file bytes or separately protected passkeys are identical.
+    // Never offer such items for automatic exact-duplicate selection/deletion.
+    if (cipher.attachments?.length || cipher.login?.fido2Credentials?.length) return [];
+    return [buildCipherDuplicateSignature(cipher)];
+  }
   if (Number(cipher.type || 1) !== 1 || !cipher.login) return [];
 
   const username = duplicateLoginUsername(cipher);

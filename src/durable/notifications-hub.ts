@@ -19,6 +19,7 @@ const SIGNALR_UPDATE_TYPE_SYNC_SEND_DELETE = 14;
 const SIGNALR_UPDATE_TYPE_AUTH_REQUEST = 15;
 const SIGNALR_UPDATE_TYPE_AUTH_REQUEST_RESPONSE = 16;
 const SIGNALR_UPDATE_TYPE_BACKUP_RESTORE_PROGRESS = 102;
+const TOKEN_CLEANUP_BATCH_SIZE = 128;
 const WEBSOCKET_CONNECTION_TOKEN_PREFIX = 'ws-token:';
 const WEBSOCKET_CONNECTION_TOKEN_TTL_MS = 60 * 1000;
 
@@ -357,22 +358,25 @@ export class NotificationsHub extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
-    const tokens = await this.ctx.storage.list<WebSocketConnectionToken>({
-      prefix: WEBSOCKET_CONNECTION_TOKEN_PREFIX,
-    });
-    const expiredKeys: string[] = [];
     let nextExpiration: number | null = null;
-
-    for (const [key, token] of tokens) {
-      if (token.expiresAt <= now) {
-        expiredKeys.push(key);
-      } else if (nextExpiration === null || token.expiresAt < nextExpiration) {
-        nextExpiration = token.expiresAt;
+    let startAfter: string | undefined;
+    // DO storage bulk delete takes at most 128 keys. Stream pages so a
+    // reconnect burst cannot strand the cleanup alarm or allocate all tickets.
+    while (true) {
+      const tokens = await this.ctx.storage.list<WebSocketConnectionToken>({
+        prefix: WEBSOCKET_CONNECTION_TOKEN_PREFIX,
+        limit: TOKEN_CLEANUP_BATCH_SIZE,
+        startAfter,
+      });
+      const expired: string[] = [];
+      for (const [key, token] of tokens) {
+        startAfter = key;
+        if (token.expiresAt <= now) expired.push(key);
+        else if (nextExpiration === null || token.expiresAt < nextExpiration) nextExpiration = token.expiresAt;
       }
+      if (expired.length) await this.ctx.storage.delete(expired);
+      if (tokens.size < TOKEN_CLEANUP_BATCH_SIZE) break;
     }
-
-    // Negotiated tickets that never reach an upgrade must not remain in DO storage indefinitely.
-    if (expiredKeys.length > 0) await this.ctx.storage.delete(expiredKeys);
     if (nextExpiration !== null) await this.ctx.storage.setAlarm(nextExpiration);
   }
 
@@ -441,14 +445,17 @@ export class NotificationsHub extends DurableObject<Env> {
 
     if (sockets.length === 0) return;
 
+    // Every subscriber in one protocol receives the same frame.
+    let json: string | undefined;
+    let binary: Uint8Array | undefined;
     for (const ws of sockets) {
       const attachment = ws.deserializeAttachment() as WsAttachment | null;
-      if (!attachment?.handshakeComplete) continue;
+      if (!attachment?.handshakeComplete || attachment.kind !== 'user') continue;
       try {
         if (attachment.protocol === 'json') {
-          ws.send(buildSignalRJsonInvocation(updateType, payload, contextId));
+          ws.send(json ??= buildSignalRJsonInvocation(updateType, payload, contextId));
         } else {
-          ws.send(buildSignalRMessagePackInvocation(updateType, payload, contextId));
+          ws.send(binary ??= buildSignalRMessagePackInvocation(updateType, payload, contextId));
         }
       } catch {
         try {

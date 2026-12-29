@@ -31,7 +31,9 @@ import {
   type SidebarFilter,
   type VaultSortMode,
 } from '@/components/vault/vault-page-helpers';
-import { calcTotpNow, type TotpCodeResult } from '@/lib/crypto';
+import type { TotpCodeResult } from '@/lib/crypto';
+import { indexDuplicateGroups, sortDuplicateGroupMembers } from '@/lib/duplicate-groups';
+import { createTotpClock } from '@/lib/totp-clock';
 import { computeSshFingerprint, generateDefaultSshKeyMaterial } from '@/lib/ssh';
 import { ChevronLeft } from 'lucide-preact';
 import type { Cipher, CustomFieldType, Folder, VaultDraft, VaultDraftField } from '@/lib/types';
@@ -353,45 +355,14 @@ export default function VaultPage(props: VaultPageProps) {
     []
   );
 
-  const duplicateSignatureInfo = useMemo(() => {
-    if (sidebarFilter.kind !== 'duplicates') return null;
-    const byId = new Map<string, string[]>();
-    const counts = new Map<string, number>();
-    for (const cipher of props.ciphers) {
-      if (!isCipherVisibleInNormalVault(cipher)) continue;
-      const signatures = Array.from(new Set(buildCipherDuplicateSignatures(cipher, duplicateMode)));
-      byId.set(cipher.id, signatures);
-      for (const signature of signatures) {
-        counts.set(signature, (counts.get(signature) || 0) + 1);
-      }
-    }
-    return { byId, counts };
-  }, [props.ciphers, sidebarFilter.kind, duplicateMode]);
-
   const duplicateGroupIndexById = useMemo(() => {
-    if (!duplicateSignatureInfo) return new Map<string, number>();
-    const groupKeyById = new Map<string, string>();
-    const groupKeys = new Set<string>();
+    if (sidebarFilter.kind !== 'duplicates') return new Map<string, number>();
+    const byId = new Map<string, string[]>();
     for (const cipher of props.ciphers) {
-      const groupKey = (duplicateSignatureInfo.byId.get(cipher.id) || [])
-        .filter((signature) => (duplicateSignatureInfo.counts.get(signature) || 0) >= 2)
-        .sort()[0];
-      if (!groupKey) continue;
-      groupKeyById.set(cipher.id, groupKey);
-      groupKeys.add(groupKey);
+      if (isCipherVisibleInNormalVault(cipher)) byId.set(cipher.id, buildCipherDuplicateSignatures(cipher, duplicateMode));
     }
-    const groupIndexByKey = new Map<string, number>();
-    Array.from(groupKeys).sort().forEach((groupKey, index) => {
-      // Keep indices unique (no modulo): they are used both for group colors and
-      // as the group identity when selecting duplicate items to delete.
-      groupIndexByKey.set(groupKey, index);
-    });
-    const byId = new Map<string, number>();
-    for (const [cipherId, groupKey] of groupKeyById.entries()) {
-      byId.set(cipherId, groupIndexByKey.get(groupKey) || 0);
-    }
-    return byId;
-  }, [props.ciphers, duplicateSignatureInfo]);
+    return indexDuplicateGroups(byId);
+  }, [props.ciphers, sidebarFilter.kind, duplicateMode]);
 
   const filteredCiphers = useMemo(() => {
     const next = props.ciphers.filter((cipher) => {
@@ -402,12 +373,7 @@ export default function VaultPage(props: VaultPageProps) {
         if (!isCipherVisibleInArchive(cipher)) return false;
       } else {
         if (!isCipherVisibleInNormalVault(cipher)) return false;
-        if (sidebarFilter.kind === 'duplicates') {
-          const signatures = duplicateSignatureInfo?.byId.get(cipher.id) || [];
-          if (!signatures.some((signature) => (duplicateSignatureInfo?.counts.get(signature) || 0) >= 2)) {
-            return false;
-          }
-        }
+        if (sidebarFilter.kind === 'duplicates' && !duplicateGroupIndexById.has(cipher.id)) return false;
         if (sidebarFilter.kind === 'favorite' && !cipher.favorite) return false;
         if (sidebarFilter.kind === 'type' && meta?.typeKey !== sidebarFilter.value) return false;
         if (sidebarFilter.kind === 'folder') {
@@ -422,36 +388,10 @@ export default function VaultPage(props: VaultPageProps) {
       return !!meta?.searchText.includes(searchQuery);
     });
 
-    // Pre-compute group min name for duplicates group ordering
-    const groupMinName = new Map<string, string>();
-    if (sidebarFilter.kind === 'duplicates' && duplicateSignatureInfo) {
-      for (const cipher of next) {
-        const gk = (duplicateSignatureInfo.byId.get(cipher.id) || [])
-          .filter(s => (duplicateSignatureInfo.counts.get(s) || 0) >= 2)
-          .sort()[0] || '';
-        if (!gk) continue;
-        const name = cipherMetaById.get(cipher.id)?.name || '';
-        const cur = groupMinName.get(gk);
-        if (!cur || nameCollator.compare(name, cur) < 0) groupMinName.set(gk, name);
-      }
+    if (sidebarFilter.kind === 'duplicates') {
+      return sortDuplicateGroupMembers(next, duplicateGroupIndexById, (id) => cipherMetaById.get(id)?.name || '', nameCollator);
     }
-
     next.sort((a, b) => {
-      // Duplicates view: group by color, sort A-Z within each group
-      if (sidebarFilter.kind === 'duplicates' && duplicateSignatureInfo) {
-        const gk = (id: string) => (duplicateSignatureInfo.byId.get(id) || [])
-          .filter(s => (duplicateSignatureInfo.counts.get(s) || 0) >= 2)
-          .sort()[0] || '';
-        const gA = gk(a.id), gB = gk(b.id);
-        if (gA !== gB) return !gA ? 1 : !gB ? -1 : nameCollator.compare(
-          groupMinName.get(gA) || '', groupMinName.get(gB) || ''
-        ) || (gA < gB ? -1 : 1);
-        return nameCollator.compare(
-          cipherMetaById.get(a.id)?.name || '',
-          cipherMetaById.get(b.id)?.name || ''
-        ) || String(a.id || '').localeCompare(String(b.id || ''));
-      }
-
       const metaA = cipherMetaById.get(a.id);
       const metaB = cipherMetaById.get(b.id);
       if (sortMode === 'edited') {
@@ -469,7 +409,7 @@ export default function VaultPage(props: VaultPageProps) {
     });
 
     return next;
-  }, [props.ciphers, cipherMetaById, sidebarFilter, searchQuery, sortMode, duplicateSignatureInfo, nameCollator]);
+  }, [props.ciphers, cipherMetaById, sidebarFilter, searchQuery, sortMode, duplicateGroupIndexById, nameCollator]);
 
   const filteredCipherIds = useMemo(() => {
     const ids = new Set<string>();
@@ -604,9 +544,10 @@ export default function VaultPage(props: VaultPageProps) {
     }
     let stopped = false;
     let timer = 0;
+    const readCode = createTotpClock(raw);
     const tick = async () => {
       try {
-        const now = await calcTotpNow(raw);
+        const now = await readCode();
         if (!stopped) setTotpLive(now);
       } catch {
         if (!stopped) setTotpLive(null);
@@ -1125,20 +1066,6 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }, []);
   const handleSyncVault = useCallback(() => { void syncVault(); }, [props.onRefresh]);
   const handleOpenBulkDelete = useCallback(() => setBulkDeleteOpen(true), []);
-  const handleSelectDuplicates = useCallback(() => {
-    if (duplicateMode !== 'exact') return;
-    const map: Record<string, boolean> = {};
-    const seen = new Set<string>();
-    for (const cipher of filteredCiphers) {
-      const signature = duplicateSignatureInfo?.byId.get(cipher.id)?.[0] || buildCipherDuplicateSignatures(cipher, 'exact')[0];
-      if (seen.has(signature)) {
-        map[cipher.id] = true;
-        continue;
-      }
-      seen.add(signature);
-    }
-    setSelectedMap(map);
-  }, [filteredCiphers, duplicateSignatureInfo, duplicateMode]);
   const handleSelectUniqueFromDuplicates = useCallback(() => {
     const map: Record<string, boolean> = {};
     const seen = new Set<number>();
@@ -1153,6 +1080,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
     }
     setSelectedMap(map);
   }, [filteredCiphers, duplicateGroupIndexById]);
+  const handleSelectDuplicates = useCallback(() => {
+    if (duplicateMode === 'exact') handleSelectUniqueFromDuplicates();
+  }, [duplicateMode, handleSelectUniqueFromDuplicates]);
   const handleSelectAll = useCallback(() => {
     const map: Record<string, boolean> = {};
     for (const cipher of filteredCiphers) map[cipher.id] = true;

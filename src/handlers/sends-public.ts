@@ -291,7 +291,7 @@ export async function handleDownloadSendFile(
 
   const storage = new StorageService(env.DB);
   const send = await storage.getSend(sendId);
-  if (!send || !isSendAvailable(send) || send.type !== SendType.File) {
+  if (!send || !isSendAvailable(send, 'reservedFile') || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   const data = parseStoredSendData(send);

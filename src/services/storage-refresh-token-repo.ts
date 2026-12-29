@@ -46,7 +46,6 @@ export async function getRefreshTokenRecord(
   db: D1Database,
   refreshTokenKey: RefreshTokenKeyFn,
   maybeCleanupExpiredRefreshTokens: CleanupExpiredFn,
-  deleteRefreshTokenRecord: (token: string) => Promise<void>,
   token: string
 ): Promise<RefreshTokenRecord | null> {
   const now = Date.now();
@@ -56,9 +55,9 @@ export async function getRefreshTokenRecord(
   const row = await db
     .prepare(
       'SELECT user_id, expires_at, device_identifier, device_session_stamp, security_stamp, created_at, last_used_at, absolute_expires_at, client_type ' +
-        'FROM refresh_tokens WHERE token = ?'
+        'FROM refresh_tokens WHERE token = ? AND expires_at > ? AND (absolute_expires_at IS NULL OR absolute_expires_at > ?)'
     )
-    .bind(tokenKey)
+    .bind(tokenKey, now, now)
     .first<{
       user_id: string;
       expires_at: number;
@@ -72,10 +71,6 @@ export async function getRefreshTokenRecord(
     }>();
 
   if (!row) return null;
-  if ((row.expires_at && row.expires_at < now) || (row.absolute_expires_at && row.absolute_expires_at < now)) {
-    await deleteRefreshTokenRecord(token);
-    return null;
-  }
   return {
     userId: row.user_id,
     expiresAt: row.expires_at,
@@ -104,7 +99,7 @@ export async function extendRefreshTokenExpiry(
         'WHEN absolute_expires_at IS NOT NULL AND absolute_expires_at < ? THEN absolute_expires_at ' +
         'ELSE ? END, ' +
         'last_used_at = ? ' +
-        'WHERE token = ? AND expires_at >= ? AND (absolute_expires_at IS NULL OR absolute_expires_at >= ?)'
+        'WHERE token = ? AND expires_at > ? AND (absolute_expires_at IS NULL OR absolute_expires_at > ?)'
     )
     .bind(requestedExpiresAtMs, requestedExpiresAtMs, nowMs, tokenKey, nowMs, nowMs)
     .run();
@@ -139,8 +134,7 @@ export async function bindRefreshTokenDeviceStamp(
 
 export async function deleteRefreshToken(db: D1Database, refreshTokenKey: RefreshTokenKeyFn, token: string): Promise<void> {
   const tokenKey = await refreshTokenKey(token);
-  await db.prepare('DELETE FROM refresh_tokens WHERE token = ?').bind(token).run();
-  await db.prepare('DELETE FROM refresh_tokens WHERE token = ?').bind(tokenKey).run();
+  await db.prepare('DELETE FROM refresh_tokens WHERE token IN (?, ?)').bind(token, tokenKey).run();
 }
 
 export async function deleteRefreshTokensByUserId(db: D1Database, userId: string): Promise<number> {

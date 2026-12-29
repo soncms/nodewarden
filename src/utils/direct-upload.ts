@@ -64,14 +64,19 @@ export async function parseDirectUploadPayload(
   } = options;
   const contentType = request.headers.get('content-type') || '';
 
-  if (contentType.includes('multipart/form-data')) {
+  if (contentType.toLowerCase().startsWith('multipart/form-data')) {
     const declaredSize = parseContentLength(request);
     if (declaredSize !== null && declaredSize > getMultipartRequestMaxBytes(maxFileSize)) {
       return errorResponse(tooLargeMessage, 413);
     }
-    const formData = await request.formData();
-    const file = formData.get('data') as File | null;
-    if (!file) {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return errorResponse('Invalid multipart form data', 400);
+    }
+    const file = formData.get('data');
+    if (!file || typeof file === 'string') {
       return errorResponse(missingBodyMessage, 400);
     }
     if (file.size > maxFileSize) {

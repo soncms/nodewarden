@@ -1,3 +1,4 @@
+import { consumeTwoFactorRecovery } from '../services/two-factor-recovery';
 import { Env, TokenResponse, User } from '../types';
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
@@ -7,7 +8,7 @@ import { getRefreshTokenSlidingTtlMs, LIMITS } from '../config/limits';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
 import { createRefreshToken } from '../utils/jwt';
 import { readAuthRequestDeviceInfo } from '../utils/device';
-import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
+import { recoveryCodeEquals } from '../utils/recovery-code';
 import { generateUUID } from '../utils/uuid';
 import { issueSendAccessToken } from './sends';
 import { registerMobilePushDevice } from '../services/push-relay';
@@ -529,23 +530,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         if (!recoveryCodeEquals(normalizedTwoFactorToken, user.totpRecoveryCode)) {
           return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
         }
-        user.totpSecret = null;
-        user.yubikeyKey1 = null;
-        user.yubikeyKey2 = null;
-        user.yubikeyKey3 = null;
-        user.yubikeyKey4 = null;
-        user.yubikeyKey5 = null;
-        user.yubikeyNfc = false;
-        for (const credential of effectiveWebAuthnCredentials) {
-          await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
+        if (!await consumeTwoFactorRecovery(env.DB, user)) {
+          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
         }
-        user.totpRecoveryCode = createRecoveryCode();
-        user.securityStamp = generateUUID();
-        user.updatedAt = new Date().toISOString();
-        await storage.saveUser(user);
-        await storage.deleteRefreshTokensByUserId(user.id);
-        await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-        AuthService.invalidateUserCache(user.id);
         rememberRequested = false;
       } else {
         // Unsupported provider for this server profile behaves as an invalid 2FA attempt.
@@ -555,13 +542,21 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       // Upstream behavior: do not issue a new remember token when auth itself used remember provider.
       if (rememberRequested && !passedByRememberToken && deviceInfo.deviceIdentifier) {
         trustedTwoFactorTokenToReturn = createRefreshToken();
-        await storage.saveTrustedTwoFactorDeviceToken(
-          trustedTwoFactorTokenToReturn,
-          user.id,
-          deviceInfo.deviceIdentifier,
-          Date.now() + TWO_FACTOR_REMEMBER_TTL_MS
-        );
       }
+    }
+
+    // Do not persist a session, remember token or device unless we won the
+    // single-use grant. A user may submit the approval from two clients.
+    if (validatedAuthRequestId && !await storage.markAuthRequestAuthenticated(validatedAuthRequestId, user.id)) {
+      return identityErrorResponse('Approval is no longer available', 'invalid_grant', 400);
+    }
+    if (trustedTwoFactorTokenToReturn && deviceInfo.deviceIdentifier) {
+      await storage.saveTrustedTwoFactorDeviceToken(
+        trustedTwoFactorTokenToReturn,
+        user.id,
+        deviceInfo.deviceIdentifier,
+        Date.now() + TWO_FACTOR_REMEMBER_TTL_MS
+      );
     }
 
     if (!normalizedAuthRequestId) {
@@ -576,9 +571,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     // Successful login - clear failed attempts
     await rateLimit.clearLoginAttempts(loginIdentifier);
-    if (validatedAuthRequestId) {
-      await storage.markAuthRequestAuthenticated(validatedAuthRequestId);
-    }
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));

@@ -1,7 +1,4 @@
 import type { Env } from '../types';
-import {
-  setConfigValue as saveConfigValue,
-} from './storage-config-repo';
 
 const PUSH_RELAY_URI = 'https://push.bitwarden.com';
 const PUSH_IDENTITY_URI = 'https://identity.bitwarden.com';
@@ -10,13 +7,16 @@ const PUSH_INSTALLATION_ID_KEY = 'push.installation.id';
 const PUSH_INSTALLATION_KEY_KEY = 'push.installation.key';
 const PUSH_REQUEST_TIMEOUT_MS = 5000;
 
+type Installation = { id: string; key: string };
+
 interface CachedPushAccessToken {
+  installationId: string;
   token: string;
   expiresAt: number;
 }
 
 let cachedPushAccessToken: CachedPushAccessToken | null = null;
-let pushInstallationProvisionPromise: Promise<{ id: string; key: string } | null> | null = null;
+const installationAttempts = new WeakMap<D1Database, Promise<Installation | null>>();
 
 async function fetchPushEndpoint(url: string, init: RequestInit, errorMessage: string): Promise<Response | null> {
   const controller = new AbortController();
@@ -38,22 +38,18 @@ function randomInstallationEmail(): string {
   return `${localPart}@nodewarden.app`;
 }
 
-async function getConfigKeyPresence(db: D1Database, key: string): Promise<string | null> {
-  const row = await db.prepare('SELECT value FROM config WHERE key = ? LIMIT 1').bind(key).first<{ value: string }>();
-  return typeof row?.value === 'string' ? row.value : null;
+async function getPushInstallationCredentials(db: D1Database): Promise<Installation | null> {
+  // One D1 snapshot; never combine halves from different registrations.
+  const row = await db.prepare(
+    'SELECT (SELECT value FROM config WHERE key = ?) AS id, ' +
+    '(SELECT value FROM config WHERE key = ?) AS key'
+  ).bind(PUSH_INSTALLATION_ID_KEY, PUSH_INSTALLATION_KEY_KEY).first<{ id: string | null; key: string | null }>();
+  const id = row?.id?.trim();
+  const key = row?.key?.trim();
+  return id && key ? { id, key } : null;
 }
 
-async function getPushInstallationCredentials(db: D1Database): Promise<{ id: string; key: string } | null> {
-  const [id, key] = await Promise.all([
-    getConfigKeyPresence(db, PUSH_INSTALLATION_ID_KEY),
-    getConfigKeyPresence(db, PUSH_INSTALLATION_KEY_KEY),
-  ]);
-  const normalizedId = String(id || '').trim();
-  const normalizedKey = String(key || '').trim();
-  return normalizedId && normalizedKey ? { id: normalizedId, key: normalizedKey } : null;
-}
-
-async function provisionPushInstallationCredentials(db: D1Database): Promise<{ id: string; key: string } | null> {
+async function provisionPushInstallationCredentials(db: D1Database): Promise<Installation | null> {
   const existing = await getPushInstallationCredentials(db);
   if (existing) return existing;
 
@@ -86,33 +82,35 @@ async function provisionPushInstallationCredentials(db: D1Database): Promise<{ i
     return null;
   }
 
-  await Promise.all([
-    saveConfigValue(db, PUSH_INSTALLATION_ID_KEY, id),
-    saveConfigValue(db, PUSH_INSTALLATION_KEY_KEY, key),
-  ]);
-  return { id, key };
+  // Isolates can register simultaneously. Persist both halves in one statement
+  // and keep the first complete pair, including when repairing a partial row.
+  const persisted = await db.prepare(`
+    INSERT INTO config(key, value)
+    SELECT k, v FROM (SELECT ?1 AS k, ?2 AS v UNION ALL SELECT ?3, ?4)
+    WHERE (SELECT count(*) FROM config WHERE key IN (?1, ?3) AND trim(value) != '') < 2
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).bind(PUSH_INSTALLATION_ID_KEY, id, PUSH_INSTALLATION_KEY_KEY, key).run();
+  return persisted.meta.changes === 2 ? { id, key } : getPushInstallationCredentials(db);
 }
 
-export async function ensurePushInstallationCredentials(db: D1Database): Promise<{ id: string; key: string } | null> {
-  if (pushInstallationProvisionPromise) return pushInstallationProvisionPromise;
-
+export async function ensurePushInstallationCredentials(db: D1Database): Promise<Installation | null> {
+  const pending = installationAttempts.get(db);
+  if (pending) return pending;
   const attempt = provisionPushInstallationCredentials(db);
-  pushInstallationProvisionPromise = attempt;
+  installationAttempts.set(db, attempt);
   try {
     return await attempt;
   } finally {
-    if (pushInstallationProvisionPromise === attempt) {
-      pushInstallationProvisionPromise = null;
-    }
+    installationAttempts.delete(db);
   }
 }
 
-async function getPushAccessToken(env: Env): Promise<string | null> {
-  const credentials = await ensurePushInstallationCredentials(env.DB);
+async function getPushAccessToken(env: Env, installation?: Installation): Promise<string | null> {
+  const credentials = installation ?? await ensurePushInstallationCredentials(env.DB);
   if (!credentials) return null;
 
   const now = Date.now();
-  if (cachedPushAccessToken && cachedPushAccessToken.expiresAt > now + 30_000) {
+  if (cachedPushAccessToken?.installationId === credentials.id && cachedPushAccessToken.expiresAt > now + 30_000) {
     return cachedPushAccessToken.token;
   }
 
@@ -151,14 +149,15 @@ async function getPushAccessToken(env: Env): Promise<string | null> {
 
   const expiresInSeconds = Math.max(60, Number(body?.expires_in || 3600));
   cachedPushAccessToken = {
+    installationId: credentials.id,
     token,
     expiresAt: now + Math.floor(expiresInSeconds * 500),
   };
   return token;
 }
 
-async function postToPushRelay(env: Env, path: string, body?: unknown): Promise<boolean> {
-  const token = await getPushAccessToken(env);
+async function postToPushRelay(env: Env, path: string, body?: unknown, installation?: Installation): Promise<boolean> {
+  const token = await getPushAccessToken(env, installation);
   if (!token) return false;
 
   const response = await fetchPushEndpoint(
@@ -226,7 +225,7 @@ export async function registerMobilePushDevice(
     type: input.type,
     identifier: input.deviceIdentifier,
     installationId: credentials.id,
-  });
+  }, credentials);
 }
 
 export async function unregisterMobilePushDevice(env: Env, pushUuid: string | null | undefined): Promise<boolean> {

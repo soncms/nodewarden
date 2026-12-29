@@ -98,6 +98,38 @@ import {
   handleUpdateAuthRequest,
 } from './handlers/auth-requests';
 
+// These route aliases never vary by user or request.
+const blockedAccountPaths = new Set([
+  '/api/accounts/set-password',
+  '/api/accounts/delete',
+  '/api/accounts/delete-account',
+  '/api/accounts/delete-vault',
+]);
+
+const mailBackedAccountPaths = new Set([
+  '/api/accounts/email-token',
+  '/accounts/email-token',
+  '/api/accounts/verify-email',
+  '/accounts/verify-email',
+  '/api/accounts/verify-email-token',
+  '/accounts/verify-email-token',
+  '/api/accounts/request-otp',
+  '/accounts/request-otp',
+  '/api/accounts/verify-otp',
+  '/accounts/verify-otp',
+]);
+
+const emailTwoFactorPaths = new Set([
+  '/api/two-factor/get-email',
+  '/two-factor/get-email',
+  '/api/two-factor/send-email',
+  '/two-factor/send-email',
+  '/api/two-factor/send-email-login',
+  '/two-factor/send-email-login',
+  '/api/two-factor/email',
+  '/two-factor/email',
+]);
+
 export async function handleAuthenticatedRoute(
   request: Request,
   env: Env,
@@ -107,12 +139,6 @@ export async function handleAuthenticatedRoute(
   method: string
 ): Promise<Response | null> {
   if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
-    const blockedAccountPaths = new Set([
-      '/api/accounts/set-password',
-      '/api/accounts/delete',
-      '/api/accounts/delete-account',
-      '/api/accounts/delete-vault',
-    ]);
     if (blockedAccountPaths.has(path)) {
       return errorResponse('Not implemented', 501);
     }
@@ -122,32 +148,10 @@ export async function handleAuthenticatedRoute(
     return unsupportedResponse('KDF changes are not supported by this server.');
   }
 
-  const mailBackedAccountPaths = new Set([
-    '/api/accounts/email-token',
-    '/accounts/email-token',
-    '/api/accounts/verify-email',
-    '/accounts/verify-email',
-    '/api/accounts/verify-email-token',
-    '/accounts/verify-email-token',
-    '/api/accounts/request-otp',
-    '/accounts/request-otp',
-    '/api/accounts/verify-otp',
-    '/accounts/verify-otp',
-  ]);
   if (mailBackedAccountPaths.has(path) && (method === 'POST' || method === 'PUT')) {
     return unsupportedResponse('Email delivery is not supported by this server.');
   }
 
-  const emailTwoFactorPaths = new Set([
-    '/api/two-factor/get-email',
-    '/two-factor/get-email',
-    '/api/two-factor/send-email',
-    '/two-factor/send-email',
-    '/api/two-factor/send-email-login',
-    '/two-factor/send-email-login',
-    '/api/two-factor/email',
-    '/two-factor/email',
-  ]);
   if (emailTwoFactorPaths.has(path) && (method === 'POST' || method === 'PUT' || method === 'DELETE')) {
     return unsupportedResponse('Email two-step login is not supported by this server.');
   }
@@ -285,7 +289,7 @@ export async function handleAuthenticatedRoute(
   }
 
   if (path === '/api/sync' && method === 'GET') {
-    return handleSync(request, env, userId);
+    return handleSync(request, env, currentUser);
   }
 
   if (path.startsWith('/notifications/')) {

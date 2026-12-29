@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from '../src/index';
+import { STORAGE_SCHEMA_VERSION } from '../src/services/storage';
 import type { Env } from '../src/types';
 
 test('concurrent database initialization retries after rejection and timeout', async (ctx) => {
@@ -19,7 +20,7 @@ test('concurrent database initialization retries after rejection and timeout', a
       if (batchCalls === 2) await stalledProbe;
       return [
         { results: [] },
-        { results: [{ schema_version: '2026-11-04-user-key-id', required_table_count: 4 }] },
+        { results: [{ schema_version: STORAGE_SCHEMA_VERSION, required_table_count: 4 }] },
       ];
     },
     prepare: (sql: string) => {
@@ -35,7 +36,7 @@ test('concurrent database initialization retries after rejection and timeout', a
       return statement;
     },
   } as unknown as Env['DB'];
-  const env = { DB: db } as Env;
+  const env = { DB: db, JWT_SECRET: 'test-only-'.repeat(8) } as Env;
   const makeContext = () => {
     const pending: Promise<unknown>[] = [];
     return {
@@ -43,7 +44,7 @@ test('concurrent database initialization retries after rejection and timeout', a
       ctx: { waitUntil: (promise: Promise<unknown>) => pending.push(promise) } as ExecutionContext,
     };
   };
-  const request = () => new Request('https://nodewarden.example/.well-known/appspecific/com.chrome.devtools.json', {
+  const request = () => new Request('https://nodewarden.example/api/sync', {
     headers: { 'CF-Connecting-IP': '192.0.2.1' },
   });
 
@@ -61,7 +62,7 @@ test('concurrent database initialization retries after rejection and timeout', a
 
   const recovered = makeContext();
   const recoveredResponse = await worker.fetch(request(), env, recovered.ctx);
-  assert.equal(recoveredResponse.status, 200);
+  assert.equal(recoveredResponse.status, 401); // Ready DB; no authentication supplied.
   assert.equal(batchCalls, 3);
   assert.equal(recovered.pending.length, 1);
 

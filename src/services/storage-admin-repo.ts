@@ -213,23 +213,19 @@ export async function listAuditLogs(db: D1Database, options: AuditLogListOptions
   const offset = Math.max(0, Math.floor(options.offset || 0));
   const { where, params } = buildAuditWhere(options);
 
-  const rows = await db
-    .prepare(
+  const joins = ' LEFT JOIN users actor ON actor.id = l.actor_user_id ' +
+    "LEFT JOIN users target ON l.target_type = 'user' AND target.id = l.target_id ";
+  // Report the actual filtered total on every page, not just the offset + 1
+  // lower bound. Both statements see the same D1 snapshot in one round trip.
+  // The count does not need to visit users unless the text filter uses emails.
+  const [page, count] = await db.batch<Record<string, unknown>>([
+    db.prepare(
       'SELECT l.id, l.actor_user_id, actor.email AS actor_email, l.action, l.category, l.level, l.target_type, l.target_id, target.email AS target_user_email, l.metadata, l.created_at ' +
-        'FROM audit_logs l ' +
-        'LEFT JOIN users actor ON actor.id = l.actor_user_id ' +
-        "LEFT JOIN users target ON l.target_type = 'user' AND target.id = l.target_id " +
-        `${where} ORDER BY l.created_at DESC LIMIT ? OFFSET ?`
-    )
-    .bind(...params, limit + 1, offset)
-    .all<any>();
-  const results = rows.results || [];
-  const logs = results.slice(0, limit).map(auditLogFromRow);
-  const hasMore = results.length > limit;
-
-  return {
-    logs,
-    total: offset + logs.length + (hasMore ? 1 : 0),
-    hasMore,
-  };
+      'FROM audit_logs l' + joins + where + ' ORDER BY l.created_at DESC, l.rowid DESC LIMIT ? OFFSET ?'
+    ).bind(...params, limit, offset),
+    db.prepare('SELECT COUNT(*) AS total FROM audit_logs l ' + (options.q ? joins : '') + where).bind(...params),
+  ]);
+  const logs = (page.results || []).map(auditLogFromRow);
+  const total = Number(count.results?.[0]?.total ?? 0);
+  return { logs, total, hasMore: offset + logs.length < total };
 }

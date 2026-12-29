@@ -19,7 +19,7 @@ import {
   getAttachmentObjectKey,
   getBlobObject,
   getBlobStorageMaxBytes,
-  putBlobObject,
+  createUploadBlob,
 } from '../services/blob-store';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 
@@ -123,12 +123,8 @@ async function processAttachmentUpload(
   }
 
   const path = getAttachmentObjectKey(cipherId, attachment.id);
-  if (await getBlobObject(env, path)) {
-    return errorResponse('Attachment file has already been uploaded', 409);
-  }
-
   try {
-    await putBlobObject(env, path, upload.body, {
+    const created = await createUploadBlob(env, path, upload.body, {
       size: upload.size,
       contentType: upload.contentType,
       customMetadata: {
@@ -136,6 +132,7 @@ async function processAttachmentUpload(
         attachmentId: attachment.id,
       },
     });
+    if (!created) return errorResponse('Attachment file has already been uploaded', 409);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('KV object too large')) {
@@ -182,11 +179,20 @@ export async function handleCreateAttachment(
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body.fileName || !body.key) {
+  if (!body || typeof body.fileName !== 'string' || !body.fileName || typeof body.key !== 'string' || !body.key) {
     return errorResponse('fileName and key are required', 400);
   }
 
-  const fileSize = body.fileSize || 0;
+  const fileSize = Number(body.fileSize ?? 0);
+  const maxFileSize = getBlobStorageMaxBytes(env, LIMITS.attachment.maxFileSizeBytes);
+  if (!Number.isSafeInteger(fileSize) || fileSize < 0) {
+    return errorResponse('fileSize must be a non-negative integer', 400);
+  }
+  if (fileSize > maxFileSize) {
+    return errorResponse(`File too large. Maximum size is ${Math.floor(maxFileSize / (1024 * 1024))}MB`, 413);
+  }
+  const jwtSecret = getSafeJwtSecret(env);
+  if (!jwtSecret) return errorResponse('Server configuration error', 500);
   const attachmentId = generateUUID();
 
   // Create attachment metadata
@@ -215,10 +221,6 @@ export async function handleCreateAttachment(
   // Get updated cipher for response
   const updatedCipher = await storage.getCipherForUser(cipherId, userId);
   const attachments = await storage.getAttachmentsByCipher(cipherId);
-  const jwtSecret = getSafeJwtSecret(env);
-  if (!jwtSecret) {
-    return errorResponse('Server configuration error', 500);
-  }
   const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret);
 
   return jsonResponse({

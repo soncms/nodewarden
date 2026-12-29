@@ -1,143 +1,94 @@
-import type { Cipher, Folder, Send } from '../types';
 import { getVaultRevisionDate } from './auth';
 import { clearCachedVaultCoreSnapshot, loadCachedVaultCoreSnapshot, saveCachedVaultCoreSnapshot, type VaultCoreSnapshot } from '../vault-cache';
 import { parseJson, type AuthedFetch } from './shared';
 
-interface VaultSyncResponse {
-  ciphers?: Cipher[];
-  folders?: Folder[];
-  sends?: Send[];
+interface SnapshotRecord { revisionStamp: number; snapshot: VaultCoreSnapshot }
+interface SyncState { session: symbol; memory?: SnapshotRecord; pending?: Promise<VaultCoreSnapshot> }
+const states = new Map<string, SyncState>();
+
+function stateFor(key: string): SyncState {
+  let state = states.get(key);
+  if (!state) { state = { session: Symbol() }; states.set(key, state); }
+  return state;
 }
 
-const pendingVaultCoreRequests = new Map<string, Promise<VaultCoreSnapshot>>();
-const memoryVaultCoreCache = new Map<string, { revisionStamp: number; snapshot: VaultCoreSnapshot }>();
-
-function normalizeSnapshot(body: VaultSyncResponse | null | undefined): VaultCoreSnapshot {
-  return {
-    ciphers: Array.isArray(body?.ciphers) ? body!.ciphers! : [],
-    folders: Array.isArray(body?.folders) ? body!.folders! : [],
-    sends: Array.isArray(body?.sends) ? body!.sends! : [],
-  };
-}
-
-function normalizeCachedSnapshot(snapshot: Partial<VaultCoreSnapshot> | null | undefined): VaultCoreSnapshot {
-  return {
-    ciphers: Array.isArray(snapshot?.ciphers) ? snapshot.ciphers : [],
-    folders: Array.isArray(snapshot?.folders) ? snapshot.folders : [],
-    sends: Array.isArray(snapshot?.sends) ? snapshot.sends : [],
-  };
+function normalizeSnapshot(body: Partial<VaultCoreSnapshot> | null): VaultCoreSnapshot {
+  if (!Array.isArray(body?.ciphers) || !Array.isArray(body.folders)) throw new Error('Invalid vault sync response');
+  return { ciphers: body.ciphers, folders: body.folders, sends: Array.isArray(body.sends) ? body.sends : [] };
 }
 
 export async function getCachedVaultCoreSnapshot(cacheKey: string): Promise<VaultCoreSnapshot | null> {
-  const normalizedKey = String(cacheKey || '').trim();
-  if (!normalizedKey) return null;
-  const memory = memoryVaultCoreCache.get(normalizedKey);
-  if (memory) return memory.snapshot;
-  const cached = await loadCachedVaultCoreSnapshot(normalizedKey);
-  if (!cached?.snapshot) return null;
-  const snapshot = normalizeCachedSnapshot(cached.snapshot);
-  memoryVaultCoreCache.set(normalizedKey, {
-    revisionStamp: cached.revisionStamp,
-    snapshot,
-  });
-  return snapshot;
+  const key = cacheKey.trim();
+  if (!key) return null;
+  const state = stateFor(key);
+  if (!state.memory) {
+    const cached = await loadCachedVaultCoreSnapshot(key);
+    // Logout, a mutation or a network sync may have won while IndexedDB was reading.
+    if (cached && !state.memory && states.get(key) === state) state.memory = cached;
+  }
+  return states.get(key)?.memory?.snapshot ?? null;
 }
 
 export async function invalidateVaultCoreSyncSnapshot(cacheKey: string): Promise<void> {
-  const normalizedKey = String(cacheKey || '').trim();
-  if (!normalizedKey) return;
-  pendingVaultCoreRequests.delete(normalizedKey);
-  memoryVaultCoreCache.delete(normalizedKey);
-  await clearCachedVaultCoreSnapshot(normalizedKey);
+  const key = cacheKey.trim();
+  if (!key) return;
+  states.delete(key);
+  await clearCachedVaultCoreSnapshot(key);
 }
 
-export async function saveVaultCoreSyncSnapshot(
-  cacheKey: string,
-  snapshot: VaultCoreSnapshot,
-  revisionStamp?: number | null
-): Promise<void> {
-  const normalizedKey = String(cacheKey || '').trim();
-  if (!normalizedKey) return;
-
-  const normalizedSnapshot = normalizeCachedSnapshot(snapshot);
-  const currentMemory = memoryVaultCoreCache.get(normalizedKey);
-  let nextRevisionStamp = Number(revisionStamp);
-  if (!Number.isFinite(nextRevisionStamp) || nextRevisionStamp <= 0) {
-    const cached = await loadCachedVaultCoreSnapshot(normalizedKey);
-    nextRevisionStamp = currentMemory?.revisionStamp || cached?.revisionStamp || Date.now();
-  }
-
-  memoryVaultCoreCache.set(normalizedKey, {
-    revisionStamp: nextRevisionStamp,
-    snapshot: normalizedSnapshot,
-  });
-  await saveCachedVaultCoreSnapshot(normalizedKey, nextRevisionStamp, normalizedSnapshot);
+// A local edit or individual notification cannot attest to the WHOLE account
+// revision. Keep the edited encrypted vault offline, but validate via full sync.
+export async function savePatchedVaultCoreSnapshot(cacheKey: string, snapshot: VaultCoreSnapshot): Promise<void> {
+  const key = cacheKey.trim();
+  if (!key) return;
+  states.set(key, { session: stateFor(key).session, memory: { revisionStamp: 0, snapshot } });
+  await saveCachedVaultCoreSnapshot(key, 0, snapshot);
 }
 
 export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheKey: string): Promise<VaultCoreSnapshot> {
-  const normalizedKey = String(cacheKey || '').trim();
-  if (!normalizedKey) return { ciphers: [], folders: [], sends: [] };
+  const key = cacheKey.trim();
+  if (!key) return { ciphers: [], folders: [], sends: [] };
+  const state = stateFor(key);
+  if (state.pending) return state.pending;
 
-  const existing = pendingVaultCoreRequests.get(normalizedKey);
-  if (existing) return existing;
-
+  // Join or start a fresh sync after a patch, but never retry across logout.
+  const replacement = (): Promise<VaultCoreSnapshot> | undefined => {
+    const current = states.get(key);
+    if (current === state) return;
+    if (current?.session !== state.session) throw new DOMException('Vault state changed', 'AbortError');
+    return loadVaultCoreSyncSnapshot(authedFetch, key);
+  };
   const request = (async () => {
-    const memory = memoryVaultCoreCache.get(normalizedKey);
-    let cached = await loadCachedVaultCoreSnapshot(normalizedKey);
-    if (!memory && cached?.snapshot) {
-      const snapshot = normalizeCachedSnapshot(cached.snapshot);
-      memoryVaultCoreCache.set(normalizedKey, {
-        revisionStamp: cached.revisionStamp,
-        snapshot,
-      });
-    }
-
     try {
       const revisionStamp = await getVaultRevisionDate(authedFetch);
-      const currentMemory = memoryVaultCoreCache.get(normalizedKey);
-      if (currentMemory?.revisionStamp === revisionStamp) {
-        return currentMemory.snapshot;
-      }
+      if (!state.memory && states.get(key) === state) await getCachedVaultCoreSnapshot(key);
+      const newer = replacement();
+      if (newer) return newer;
+      if (state.memory?.revisionStamp === revisionStamp) return state.memory.snapshot;
 
-      if (!cached) {
-        cached = await loadCachedVaultCoreSnapshot(normalizedKey);
-      }
-      if (cached?.revisionStamp === revisionStamp && cached.snapshot) {
-        const snapshot = normalizeCachedSnapshot(cached.snapshot);
-        memoryVaultCoreCache.set(normalizedKey, {
-          revisionStamp,
-          snapshot,
-        });
-        return snapshot;
-      }
-
-      const resp = await authedFetch('/api/sync', {
-        cache: 'no-store',
-        headers: {
-          'Cache-Control': 'no-cache',
-          Pragma: 'no-cache',
-        },
+      // Domain rules have a dedicated settings endpoint and are not part of this snapshot.
+      const resp = await authedFetch('/api/sync?excludeDomains=true', {
+        cache: 'no-store', headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
       });
       if (!resp.ok) throw new Error('Failed to load vault');
-      const body = await parseJson<VaultSyncResponse>(resp);
-      const snapshot = normalizeSnapshot(body);
-      memoryVaultCoreCache.set(normalizedKey, { revisionStamp, snapshot });
-      void saveCachedVaultCoreSnapshot(normalizedKey, revisionStamp, snapshot);
+      const snapshot = normalizeSnapshot(await parseJson<Partial<VaultCoreSnapshot>>(resp));
+      const latest = replacement();
+      if (latest) return latest;
+      state.memory = { revisionStamp, snapshot };
+      void saveCachedVaultCoreSnapshot(key, revisionStamp, snapshot);
       return snapshot;
     } catch (error) {
-      const fallbackMemory = memoryVaultCoreCache.get(normalizedKey);
-      if (fallbackMemory?.snapshot) return fallbackMemory.snapshot;
-      if (cached?.snapshot) return normalizeCachedSnapshot(cached.snapshot);
+      if ((error as Error)?.name === 'AbortError') throw error;
+      const newer = replacement();
+      if (newer) return newer;
+      const cached = await getCachedVaultCoreSnapshot(key);
+      const latest = replacement();
+      if (latest) return latest;
+      if (cached) return cached;
       throw error;
     }
   })();
-
-  pendingVaultCoreRequests.set(normalizedKey, request);
-  try {
-    return await request;
-  } finally {
-    if (pendingVaultCoreRequests.get(normalizedKey) === request) {
-      pendingVaultCoreRequests.delete(normalizedKey);
-    }
-  }
+  state.pending = request;
+  try { return await request; }
+  finally { if (state.pending === request) delete state.pending; }
 }

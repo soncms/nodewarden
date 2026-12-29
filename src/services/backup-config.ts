@@ -777,16 +777,17 @@ export function requireBackupDestination(settings: BackupSettings, destinationId
   return destination;
 }
 
+const scheduleFormatters = new Map<string, Intl.DateTimeFormat>();
 function getDateTimeParts(date: Date, timezone: string): { year: string; month: string; day: string; hour: string; minute: string } {
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  });
+  let formatter = scheduleFormatters.get(timezone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    });
+    if (scheduleFormatters.size >= 32) scheduleFormatters.clear();
+    scheduleFormatters.set(timezone, formatter);
+  }
   const parts = formatter.formatToParts(date);
   const pick = (type: string): string => parts.find((part) => part.type === type)?.value || '';
   return {

@@ -12,9 +12,22 @@ const pending = new Map<number, { resolve: (value: any) => void; reject: (error:
 function getWorker(): Worker | null {
   if (typeof Worker === 'undefined') return null;
   if (worker) return worker;
-  worker = new Worker(new URL('../workers/vault-decrypt.worker.ts', import.meta.url), { type: 'module' });
-  worker.addEventListener('message', (event: MessageEvent<WorkerResponse<unknown>>) => {
+  const instance = new Worker(new URL('../workers/vault-decrypt.worker.ts', import.meta.url), { type: 'module' });
+  worker = instance;
+  const fail = () => {
+    // A late event from a discarded worker must not reject its replacement's jobs.
+    if (worker !== instance) return;
+    worker = null;
+    instance.terminate();
+    for (const job of pending.values()) job.reject(new Error('Decrypt worker failed'));
+    pending.clear();
+  };
+  instance.addEventListener('error', fail);
+  instance.addEventListener('messageerror', fail);
+  instance.addEventListener('message', (event: MessageEvent<WorkerResponse<unknown> | { unreadable: true }>) => {
+    if (worker !== instance) return;
     const message = event.data;
+    if (!message || !('id' in message)) { fail(); return; }
     const job = pending.get(message.id);
     if (!job) return;
     pending.delete(message.id);
@@ -23,13 +36,6 @@ function getWorker(): Worker | null {
       return;
     }
     job.reject(new Error(message.error || 'Decrypt failed'));
-  });
-  worker.addEventListener('error', () => {
-    for (const [, job] of pending) {
-      job.reject(new Error('Decrypt worker failed'));
-    }
-    pending.clear();
-    worker = null;
   });
   return worker;
 }
@@ -42,7 +48,12 @@ function postJob<T>(payload: { kind: 'vault-core'; payload: DecryptVaultCoreArgs
   const id = nextJobId++;
   return new Promise<T>((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    instance.postMessage({ id, ...payload });
+    try {
+      instance.postMessage({ id, ...payload });
+    } catch (error) {
+      pending.delete(id);
+      reject(error);
+    }
   });
 }
 

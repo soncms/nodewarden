@@ -1,3 +1,5 @@
+import { nextEditRevision } from '../utils/edit-revision';
+import { updateOwnedSend } from '../services/storage-send-repo';
 import { Env, Send, SendAuthType, SendType } from '../types';
 import { StorageService } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
@@ -8,8 +10,7 @@ import { LIMITS } from '../config/limits';
 import {
   getBlobStorageMaxBytes,
   getSendFileObjectKey,
-  getBlobObject,
-  putBlobObject,
+  createUploadBlob,
   deleteBlobObject,
 } from '../services/blob-store';
 import { createSendFileUploadToken, verifySendFileUploadToken } from '../utils/jwt';
@@ -86,12 +87,8 @@ async function processSendFileUpload(
   }
 
   const path = getSendFileObjectKey(send.id, fileId);
-  if (await getBlobObject(env, path)) {
-    return errorResponse('Send file has already been uploaded', 409);
-  }
-
   try {
-    await putBlobObject(env, path, upload.body, {
+    const created = await createUploadBlob(env, path, upload.body, {
       size: upload.size,
       contentType: upload.contentType,
       customMetadata: {
@@ -99,6 +96,7 @@ async function processSendFileUpload(
         fileId,
       },
     });
+    if (!created) return errorResponse('Send file has already been uploaded', 409);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('KV object too large')) {
@@ -394,14 +392,14 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
     send.emails = null;
   }
 
-  await storage.saveSend(send);
-  const revisionDate = await storage.updateRevisionDate(userId);
-  notifyVaultSyncForRequest(request, env, userId, revisionDate);
-  notifySendCreateForRequest(request, env, send.id, userId, revisionDate);
   const jwtSecret = getSafeJwtSecret(env);
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
+  await storage.saveSend(send);
+  const revisionDate = await storage.updateRevisionDate(userId);
+  notifyVaultSyncForRequest(request, env, userId, revisionDate);
+  notifySendCreateForRequest(request, env, send.id, userId, revisionDate);
   const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret);
 
   return jsonResponse({
@@ -645,8 +643,11 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     return errorResponse('Password is required for password auth', 400);
   }
 
-  send.updatedAt = new Date().toISOString();
-  await storage.saveSend(send);
+  const previous = send.updatedAt;
+  send.updatedAt = nextEditRevision(previous);
+  if (!(await updateOwnedSend(env.DB, send, previous))) {
+    return errorResponse('Send changed or was removed. Refresh and try again.', 409);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, userId, revisionDate);
@@ -728,8 +729,11 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
   }
 
   await setSendPassword(send, null);
-  send.updatedAt = new Date().toISOString();
-  await storage.saveSend(send);
+  const previous = send.updatedAt;
+  send.updatedAt = nextEditRevision(previous);
+  if (!(await updateOwnedSend(env.DB, send, previous))) {
+    return errorResponse('Send changed or was removed. Refresh and try again.', 409);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, userId, revisionDate);
@@ -750,8 +754,11 @@ export async function handleRemoveSendAuth(request: Request, env: Env, userId: s
 
   send.authType = SendAuthType.None;
   send.emails = null;
-  send.updatedAt = new Date().toISOString();
-  await storage.saveSend(send);
+  const previous = send.updatedAt;
+  send.updatedAt = nextEditRevision(previous);
+  if (!(await updateOwnedSend(env.DB, send, previous))) {
+    return errorResponse('Send changed or was removed. Refresh and try again.', 409);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, userId, revisionDate);

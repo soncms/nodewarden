@@ -1,9 +1,8 @@
-import type { Attachment, Cipher } from '../types';
+import { ADVANCE_UPDATED_AT_SQL } from './storage-revision-repo';
+import type { Attachment } from '../types';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 type SqlChunkSize = (fixedBindCount: number) => number;
-type GetCipher = (id: string) => Promise<Cipher | null>;
-type SaveCipher = (cipher: Cipher) => Promise<void>;
 type UpdateRevisionDate = (userId: string) => Promise<string>;
 
 export async function getAttachment(db: D1Database, id: string): Promise<Attachment | null> {
@@ -203,15 +202,17 @@ export async function deleteAllAttachmentsByCipher(db: D1Database, cipherId: str
 }
 
 export async function updateCipherRevisionDate(
-  getCipherById: GetCipher,
-  saveCipherRecord: SaveCipher,
+  db: D1Database,
   updateRevisionDate: UpdateRevisionDate,
   cipherId: string
 ): Promise<{ userId: string; revisionDate: string } | null> {
-  const cipher = await getCipherById(cipherId);
-  if (!cipher) return null;
-  cipher.updatedAt = new Date().toISOString();
-  await saveCipherRecord(cipher);
-  const revisionDate = await updateRevisionDate(cipher.userId);
-  return { userId: cipher.userId, revisionDate };
+  // Never round-trip the vault payload just to touch metadata: an intervening
+  // cipher edit must survive, and a deleted cipher must not be recreated.
+  const row = await db
+    .prepare(`UPDATE ciphers SET updated_at = ${ADVANCE_UPDATED_AT_SQL} WHERE id = ? RETURNING user_id`)
+    .bind(new Date().toISOString(), cipherId)
+    .first<{ user_id: string }>();
+  if (!row) return null;
+  const revisionDate = await updateRevisionDate(row.user_id);
+  return { userId: row.user_id, revisionDate };
 }

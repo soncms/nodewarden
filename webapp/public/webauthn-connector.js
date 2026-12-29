@@ -182,7 +182,7 @@ async function initializePage() {
   let channel;
   let stopWebAuthn = false;
   let sentSuccess = false;
-  let running = false;
+  let activeAttempt = null;
 
   const defaultText = 'Read security key';
   const awaitingDefaultText = 'Awaiting security key interaction...';
@@ -206,31 +206,38 @@ async function initializePage() {
   }
 
   async function executeWebAuthn() {
-    if (running || sentSuccess) return;
+    if (activeAttempt || sentSuccess) return;
     if (stopWebAuthn) {
       stopWebAuthn = false;
       setButton(false);
       return;
     }
-    running = true;
+    const attempt = new AbortController();
+    activeAttempt = attempt;
     setButton(true);
     try {
-      const credential = await navigator.credentials.get({ publicKey });
+      const credential = await navigator.credentials.get({ publicKey, signal: attempt.signal });
+      // Some platform authenticators settle after cancellation. A later start
+      // owns its own attempt; never post or update its UI from the stale one.
+      if (activeAttempt !== attempt || attempt.signal.aborted) return;
       if (!credential) throw new Error('No security key was selected.');
       if (sentSuccess) return;
       post(`success|${buildCredentialData(credential)}`);
       sentSuccess = true;
     } catch (error) {
-      reportError(error);
+      if (activeAttempt === attempt && !attempt.signal.aborted) reportError(error);
     } finally {
-      running = false;
+      if (activeAttempt === attempt) activeAttempt = null;
     }
   }
 
   try {
     request = parseConnectorRequest(window.location.search);
     publicKey = normalizePublicKeyOptions(request.webauthnJson);
-    channel = resolveParentChannel(request, window.location.origin, await loadAllowedParentOrigins());
+    const allowed = isExtensionOrigin(normalizeAllowedOrigin(request.parentUrl))
+      ? await loadAllowedParentOrigins()
+      : [];
+    channel = resolveParentChannel(request, window.location.origin, allowed);
     setButton(false);
   } catch (error) {
     button.textContent = browserErrorMessage(error);
@@ -247,6 +254,9 @@ async function initializePage() {
     if (event.source !== window.parent || event.origin !== channel.eventOrigin) return;
     if (event.data === 'stop') {
       stopWebAuthn = true;
+      const previous = activeAttempt;
+      activeAttempt = null;
+      previous?.abort();
       setButton(false);
     } else if (event.data === 'start' && stopWebAuthn) {
       stopWebAuthn = false;

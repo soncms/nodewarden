@@ -506,12 +506,27 @@ export async function getPasswordHint(email: string): Promise<{ masterPasswordHi
 
 export function createAuthedFetch(getSession: () => SessionState | null, setSession: SessionSetter) {
   return async function authedFetch(input: string, init: RequestInit = {}): Promise<Response> {
+    const session = getSession();
+    if (!session?.accessToken) throw new Error(t('txt_offline_vault_readonly'));
+    function currentSession(): SessionState {
+      const current = getSession();
+      if (!session || !current?.accessToken || current.email !== session.email ||
+        current.symEncKey !== session.symEncKey || current.symMacKey !== session.symMacKey) {
+        throw new DOMException('Session changed', 'AbortError');
+      }
+      return current;
+    }
     const retryableRequest = async (headers: Headers): Promise<Response> => {
-      const maxAttempts = 3;
+      // A network failure / 5xx does not mean a write was rolled back.
+      // Only automatically replay reads; a definite 401 is handled separately.
+      const maxAttempts = ['GET', 'HEAD'].includes((init.method || 'GET').toUpperCase()) ? 3 : 1;
       let lastError: unknown;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        currentSession();
+        init.signal?.throwIfAborted();
         try {
           const response = await fetch(input, { ...init, headers });
+          currentSession();
           recordNodeWardenReachable();
           if (response.status !== 429 && (response.status < 500 || response.status >= 600)) {
             return response;
@@ -521,6 +536,8 @@ export function createAuthedFetch(getSession: () => SessionState | null, setSess
             return response;
           }
         } catch (error) {
+          currentSession();
+          if (init.signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
           lastError = error;
           if (attempt === maxAttempts - 1) {
             recordNodeWardenUnreachable();
@@ -533,15 +550,13 @@ export function createAuthedFetch(getSession: () => SessionState | null, setSess
       throw lastError instanceof Error ? lastError : new Error('Request failed');
     };
 
-    const session = getSession();
-    if (!session?.accessToken) throw new Error(t('txt_offline_vault_readonly'));
     const headers = new Headers(init.headers || {});
     headers.set('Authorization', `Bearer ${session.accessToken}`);
 
     let resp = await retryableRequest(headers);
     if (resp.status !== 401 || (!session.refreshToken && session.authMode !== 'web-cookie')) return resp;
 
-    const latest = getSession();
+    const latest = currentSession();
     if (latest?.accessToken && latest.accessToken !== session.accessToken) {
       const latestHeaders = new Headers(init.headers || {});
       latestHeaders.set('Authorization', `Bearer ${latest.accessToken}`);
@@ -549,8 +564,9 @@ export function createAuthedFetch(getSession: () => SessionState | null, setSess
       if (resp.status !== 401) return resp;
     }
 
-    const refreshSource = latest || session;
+    const refreshSource = currentSession();
     const refreshed = await refreshAccessTokenOnce(refreshSource);
+    currentSession(); // A lock/logout during the refresh invalidates both success and failure.
     if (!refreshed.ok) {
       if (refreshed.transient) {
         throw new Error(refreshed.error || t('txt_session_refresh_failed'));

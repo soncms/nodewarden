@@ -127,27 +127,21 @@ type IconSource = {
   headers?: HeadersInit;
 };
 
-async function fetchIconSource(source: { url: string; headers?: HeadersInit }): Promise<Response> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ICON_UPSTREAM_TIMEOUT_MS);
-  try {
-    return await fetch(source.url, {
-      headers: source.headers,
-      redirect: 'follow',
-      signal: controller.signal,
-      cf: {
-        cacheEverything: true,
-        cacheTtlByStatus: {
-          '200-299': LIMITS.cache.iconTtlSeconds,
-          '300-403': -1,
-          '404': MISSING_ICON_TTL_SECONDS,
-          '405-599': -1,
-        },
+async function fetchIconSource(source: IconSource, signal: AbortSignal): Promise<Response> {
+  return fetch(source.url, {
+    headers: source.headers,
+    redirect: 'follow',
+    signal,
+    cf: {
+      cacheEverything: true,
+      cacheTtlByStatus: {
+        '200-299': LIMITS.cache.iconTtlSeconds,
+        '300-403': -1,
+        '404': MISSING_ICON_TTL_SECONDS,
+        '405-599': -1,
       },
-    });
-  } finally {
-    clearTimeout(timeout);
-  }
+    },
+  });
 }
 
 async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
@@ -162,16 +156,14 @@ function getPositiveContentLength(headers: Headers): number | null {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-async function readIconBytes(response: Response, maxBytes: number): Promise<ArrayBuffer | null> {
+async function readIconBytes(response: Response, maxBytes: number, signal: AbortSignal): Promise<ArrayBuffer | null> {
   if (!response.body) return null;
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
-  let timedOut = false;
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    void reader.cancel().catch(() => undefined);
-  }, ICON_UPSTREAM_TIMEOUT_MS);
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
+  if (signal.aborted) cancel();
 
   try {
     while (true) {
@@ -189,10 +181,11 @@ async function readIconBytes(response: Response, maxBytes: number): Promise<Arra
   } catch {
     return null;
   } finally {
-    clearTimeout(timeout);
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
   }
 
-  if (timedOut || totalBytes === 0) return null;
+  if (signal.aborted || totalBytes === 0) return null;
 
   const output = new ArrayBuffer(totalBytes);
   const bytes = new Uint8Array(output);
@@ -291,26 +284,33 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
 
   let transientFailure = false;
   for (const source of upstreamSources) {
+    // A single deadline covers headers and body; releasing a rejected body
+    // promptly frees the outbound connection for the fallback provider.
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), ICON_UPSTREAM_TIMEOUT_MS);
     try {
-      const resp = await fetchIconSource(source);
+      const resp = await fetchIconSource(source, controller.signal);
 
       if (!resp.ok) {
+        void resp.body?.cancel().catch(() => undefined);
         if (resp.status !== 404) transientFailure = true;
         continue;
       }
       const contentType = String(resp.headers.get('Content-Type') || '').toLowerCase();
       if (!isSafeWebsiteIconContentType(contentType)) {
+        void resp.body?.cancel().catch(() => undefined);
         transientFailure = true;
         continue;
       }
 
       const contentLength = getPositiveContentLength(resp.headers);
       if (contentLength !== null && contentLength > ICON_MAX_BUFFER_BYTES) {
+        void resp.body?.cancel().catch(() => undefined);
         transientFailure = true;
         continue;
       }
 
-      const bytes = await readIconBytes(resp, ICON_MAX_BUFFER_BYTES);
+      const bytes = await readIconBytes(resp, ICON_MAX_BUFFER_BYTES, controller.signal);
       if (!bytes) {
         transientFailure = true;
         continue;
@@ -326,6 +326,8 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
       return { response: iconResponse(bytes, resp.headers.get('Content-Type')), cacheable: true };
     } catch {
       transientFailure = true;
+    } finally {
+      clearTimeout(deadline);
     }
   }
 
@@ -353,13 +355,33 @@ export async function buildWebBootstrapResponse(env: Env): Promise<WebBootstrapR
   };
 }
 
+// These route aliases never vary by user or request.
+const publicMailBackedPaths = new Set([
+  '/api/accounts/resend-new-device-otp',
+  '/accounts/resend-new-device-otp',
+  '/api/accounts/register/send-verification-email',
+  '/accounts/register/send-verification-email',
+  '/identity/accounts/register/send-verification-email',
+  '/api/accounts/register/verification-email-clicked',
+  '/accounts/register/verification-email-clicked',
+  '/identity/accounts/register/verification-email-clicked',
+  '/api/accounts/register/finish',
+  '/accounts/register/finish',
+  '/identity/accounts/register/finish',
+  '/api/accounts/verify-email-token',
+  '/accounts/verify-email-token',
+  '/api/two-factor/send-email-login',
+  '/two-factor/send-email-login',
+]);
+
 export async function handlePublicRoute(
   request: Request,
   env: Env,
   path: string,
   method: string,
   enforcePublicRateLimit: PublicRateLimiter,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  prepareDatabase?: () => Promise<Response | null>
 ): Promise<Response | null> {
   if (path === '/.well-known/appspecific/com.chrome.devtools.json' && method === 'GET') {
     return new Response('{}', {
@@ -369,12 +391,6 @@ export async function handlePublicRoute(
         'Cache-Control': 'no-store',
       },
     });
-  }
-
-  if ((path === '/api/web-bootstrap' || path === '/web-bootstrap') && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
-    return jsonResponse(await buildWebBootstrapResponse(env));
   }
 
   if (path === '/fill-assist/manifest.json' && method === 'GET') {
@@ -411,6 +427,33 @@ export async function handlePublicRoute(
       await cacheWebsiteIcon(cacheKey, result.response, ctx);
     }
     return result.response;
+  }
+
+  if ((path === '/config' || path === '/api/config') && method === 'GET') {
+    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    if (blocked) return blocked;
+    const origin = new URL(request.url).origin;
+    return jsonResponse(buildConfigResponse(origin), 200, { 'Cache-Control': 'no-store' });
+  }
+
+  if (path === '/api/version' && method === 'GET') {
+    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    if (blocked) return blocked;
+    return jsonResponse(LIMITS.compatibility.bitwardenServerVersion);
+  }
+
+  // All preceding GETs use static assets, the edge rate limiter or the icon
+  // cache only. Keep cold D1 migration and push scheduling off those paths.
+  // All other routes, including the authenticated fallback, prepare D1 here.
+  if (prepareDatabase) {
+    const initializationError = await prepareDatabase();
+    if (initializationError) return initializationError;
+  }
+
+  if ((path === '/api/web-bootstrap' || path === '/web-bootstrap') && method === 'GET') {
+    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    if (blocked) return blocked;
+    return jsonResponse(await buildWebBootstrapResponse(env));
   }
 
   const publicAttachmentMatch = path.match(/^\/api\/attachments\/([a-f0-9-]+)\/([a-f0-9-]+)$/i);
@@ -518,23 +561,6 @@ export async function handlePublicRoute(
     return handleRecoverTwoFactor(request, env);
   }
 
-  const publicMailBackedPaths = new Set([
-    '/api/accounts/resend-new-device-otp',
-    '/accounts/resend-new-device-otp',
-    '/api/accounts/register/send-verification-email',
-    '/accounts/register/send-verification-email',
-    '/identity/accounts/register/send-verification-email',
-    '/api/accounts/register/verification-email-clicked',
-    '/accounts/register/verification-email-clicked',
-    '/identity/accounts/register/verification-email-clicked',
-    '/api/accounts/register/finish',
-    '/accounts/register/finish',
-    '/identity/accounts/register/finish',
-    '/api/accounts/verify-email-token',
-    '/accounts/verify-email-token',
-    '/api/two-factor/send-email-login',
-    '/two-factor/send-email-login',
-  ]);
   if (publicMailBackedPaths.has(path) && method === 'POST') {
     const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
     if (blocked) return blocked;
@@ -551,19 +577,6 @@ export async function handlePublicRoute(
       });
     }
     return handleGetPasswordHint(request, env);
-  }
-
-  if ((path === '/config' || path === '/api/config') && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
-    const origin = new URL(request.url).origin;
-    return jsonResponse(buildConfigResponse(origin), 200, { 'Cache-Control': 'no-store' });
-  }
-
-  if (path === '/api/version' && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
-    return jsonResponse(LIMITS.compatibility.bitwardenServerVersion);
   }
 
   if (path === '/api/accounts/register' && method === 'POST') {

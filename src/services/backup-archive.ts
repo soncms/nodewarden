@@ -1,3 +1,5 @@
+import { LIMITS } from '../config/limits';
+import { LEGACY_RUNNER_LOCK_KEY, RESTORE_GATE_CONFIG_KEY } from './backup-restore-gate';
 import { zipSync, unzipSync, type UnzipFileInfo } from 'fflate';
 import type { Env } from '../types';
 import { APP_VERSION } from '../../shared/app-version';
@@ -26,12 +28,10 @@ import {
 type SqlRow = Record<string, string | number | null>;
 
 const BACKUP_FORMAT_VERSION = 1;
-const BACKUP_RUNNER_LOCK_CONFIG_KEY = 'backup.runner.lock.v1';
 const BACKUP_FILE_HASH_PREFIX_LENGTH = 5;
 // Worker-side backup export must stay well below Cloudflare CPU limits.
 // Prefer store-only ZIP entries over heavier compression to keep exports reliable.
 const BACKUP_TEXT_COMPRESSION_LEVEL = 0;
-const BACKUP_JSON_INDENT = 2;
 export const MAX_BACKUP_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_BACKUP_ARCHIVE_ENTRY_COUNT = 10_000;
 const MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
@@ -105,16 +105,11 @@ export interface BackupArchiveBuildProgressEvent {
 
 export type BackupArchiveBuildProgressReporter = (event: BackupArchiveBuildProgressEvent) => Promise<void>;
 
-async function queryRows(db: D1Database, sql: string, ...values: unknown[]): Promise<SqlRow[]> {
-  const result = await db.prepare(sql).bind(...values).all<SqlRow>();
-  return (result.results || []).map((row) => ({ ...row }));
-}
-
 function sanitizeConfigRowsForExport(rows: SqlRow[]): SqlRow[] {
   const sanitized: SqlRow[] = [];
   for (const row of rows) {
     const key = String(row.key || '').trim();
-    if (!key || key === BACKUP_RUNNER_LOCK_CONFIG_KEY || key === YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY) continue;
+    if (!key || key === LEGACY_RUNNER_LOCK_KEY || key === RESTORE_GATE_CONFIG_KEY || key === YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY) continue;
 
     if (key === BACKUP_SETTINGS_CONFIG_KEY) {
       const portableOnly = exportPortableBackupSettingsEnvelope(typeof row.value === 'string' ? row.value : null);
@@ -222,6 +217,7 @@ function validateBackupEntryName(name: string): void {
 }
 
 function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
+  const names = new Set<string>();
   let entryCount = 0;
   let totalOriginalBytes = 0;
   return (file: UnzipFileInfo): boolean => {
@@ -230,6 +226,8 @@ function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
       throw new Error('Backup archive contains too many files');
     }
     validateBackupEntryName(file.name);
+    if (names.has(file.name)) throw new Error('Backup archive contains a duplicate entry');
+    names.add(file.name);
     const originalSize = Number(file.originalSize);
     if (!Number.isFinite(originalSize) || originalSize < 0) {
       throw new Error(`Backup archive contains an invalid file size: ${file.name}`);
@@ -257,7 +255,7 @@ function getRequiredZipEntries(db: BackupPayload['db']): string[] {
 }
 
 function ensureRowArray(value: unknown, table: string): SqlRow[] {
-  if (!Array.isArray(value)) {
+  if (!Array.isArray(value) || value.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
     throw new Error(`Backup archive table ${table} is invalid`);
   }
   return value as SqlRow[];
@@ -271,14 +269,14 @@ function normalizeParsedBackupDb(value: unknown): BackupPayload['db'] {
   // Restore uses an explicit allowlist. Extra tables from old or modified
   // archives, especially runtime authentication state, are intentionally ignored.
   return {
-    config: source.config as SqlRow[],
-    users: source.users as SqlRow[],
-    domain_settings: source.domain_settings as SqlRow[],
-    user_revisions: source.user_revisions as SqlRow[],
-    folders: source.folders as SqlRow[],
-    ciphers: source.ciphers as SqlRow[],
-    attachments: source.attachments as SqlRow[],
-    webauthn_credentials: source.webauthn_credentials as SqlRow[] | undefined,
+    config: ensureRowArray(source.config, 'config'),
+    users: ensureRowArray(source.users, 'users'),
+    domain_settings: ensureRowArray(source.domain_settings ?? [], 'domain_settings'),
+    user_revisions: ensureRowArray(source.user_revisions, 'user_revisions'),
+    folders: ensureRowArray(source.folders, 'folders'),
+    ciphers: ensureRowArray(source.ciphers, 'ciphers'),
+    attachments: ensureRowArray(source.attachments, 'attachments'),
+    webauthn_credentials: ensureRowArray(source.webauthn_credentials ?? [], 'webauthn_credentials'),
   };
 }
 
@@ -292,6 +290,32 @@ function createZipEntries(files: Record<string, Uint8Array>): Record<string, Uin
 
 export interface ParseBackupArchiveOptions {
   allowExternalAttachmentBlobs?: boolean;
+}
+
+function validateAttachmentManifest(manifest: BackupManifest): void {
+  if (manifest.attachmentBlobs !== undefined) {
+    if (!Array.isArray(manifest.attachmentBlobs)) throw new Error('Backup archive attachment manifest is invalid');
+    const seenBlobs = new Set<string>();
+    for (const ref of manifest.attachmentBlobs) {
+      if (!ref || typeof ref.blobName !== 'string' || !isSafeBackupAttachmentBlobName(ref.blobName)
+          || ref.blobName !== getAttachmentObjectKey(ref.cipherId, ref.attachmentId)
+          || !Number.isSafeInteger(ref.sizeBytes) || ref.sizeBytes < 0 || seenBlobs.has(ref.blobName)) {
+        throw new Error('Backup archive attachment manifest is invalid');
+      }
+      seenBlobs.add(ref.blobName);
+    }
+  }
+}
+
+// Read only the manifest during publication so verification does not allocate a
+// second copy of the database or parse the entire vault while the ZIP is live.
+export function readBackupAttachmentManifest(bytes: Uint8Array): BackupManifestAttachmentBlob[] {
+  validateArchiveSize(bytes);
+  const validateEntry = createBackupUnzipFilter();
+  const files = unzipSync(bytes, { filter: file => validateEntry(file) && file.name === 'manifest.json' });
+  const manifest = JSON.parse(new TextDecoder().decode(files['manifest.json'])) as BackupManifest;
+  validateAttachmentManifest(manifest);
+  return manifest.attachmentBlobs || [];
 }
 
 export function parseBackupArchive(
@@ -347,6 +371,7 @@ export function parseBackupArchive(
     throw new Error('Unsupported backup format version');
   }
   const db = normalizeParsedBackupDb(rawDb);
+  validateAttachmentManifest(manifest);
 
   const externalAttachmentKeys = new Set<string>(
     options.allowExternalAttachmentBlobs
@@ -422,13 +447,13 @@ export function validateBackupPayloadContents(
     domainSettingUserIds.add(userId);
   }
 
-  const folderIds = new Set<string>();
+  const folderOwners = new Map<string, string>();
   for (const row of folderRows) {
     const id = String(row.id || '').trim();
     const userId = String(row.user_id || '').trim();
     if (!id || !userIds.has(userId)) throw new Error('Backup archive contains an invalid folder row');
-    if (folderIds.has(id)) throw new Error(`Backup archive contains duplicate folder id: ${id}`);
-    folderIds.add(id);
+    if (folderOwners.has(id)) throw new Error(`Backup archive contains duplicate folder id: ${id}`);
+    folderOwners.set(id, userId);
   }
 
   const cipherIds = new Set<string>();
@@ -437,8 +462,11 @@ export function validateBackupPayloadContents(
     const userId = String(row.user_id || '').trim();
     const folderId = String(row.folder_id || '').trim();
     if (!id || !userIds.has(userId)) throw new Error('Backup archive contains an invalid cipher row');
-    if (folderId && !folderIds.has(folderId)) {
+    if (folderId && !folderOwners.has(folderId)) {
       throw new Error(`Backup archive contains a cipher for an unknown folder: ${folderId}`);
+    }
+    if (folderId && folderOwners.get(folderId) !== userId) {
+      throw new Error('Backup archive contains a cipher assigned to another user’s folder');
     }
     if (cipherIds.has(id)) throw new Error(`Backup archive contains duplicate cipher id: ${id}`);
     cipherIds.add(id);
@@ -491,26 +519,36 @@ export async function buildBackupArchive(
     includeAttachments,
   });
   const encoder = new TextEncoder();
-  const [configRows, userRows, domainSettingsRows, revisionRows, folderRows, cipherRows, attachmentRows, accountPasskeyRows] = await Promise.all([
-    queryRows(env.DB, 'SELECT key, value FROM config ORDER BY key ASC'),
-    queryRows(env.DB, 'SELECT id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, created_at, updated_at FROM users ORDER BY created_at ASC'),
-    queryRows(env.DB, 'SELECT user_id, equivalent_domains, custom_equivalent_domains, excluded_global_equivalent_domains, updated_at FROM domain_settings ORDER BY user_id ASC'),
-    queryRows(env.DB, 'SELECT user_id, revision_date FROM user_revisions ORDER BY user_id ASC'),
-    queryRows(env.DB, 'SELECT id, user_id, name, created_at, updated_at FROM folders ORDER BY created_at ASC'),
-    queryRows(env.DB, 'SELECT id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at FROM ciphers ORDER BY created_at ASC'),
-    queryRows(env.DB, 'SELECT id, cipher_id, file_name, size, size_name, key FROM attachments ORDER BY cipher_id ASC, id ASC'),
-    queryRows(env.DB, 'SELECT id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, encrypted_user_key, encrypted_public_key, encrypted_private_key, supports_prf, created_at, updated_at FROM webauthn_credentials ORDER BY created_at ASC'),
-  ]);
+  // A single D1 batch is transactional: related rows cannot be taken from
+  // different revisions during concurrent vault writes. Keep attachment metadata
+  // last so metadata-only backups do not query the attachment table at all.
+  const queries = [
+    'SELECT key, value FROM config ORDER BY key ASC',
+    'SELECT id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, created_at, updated_at FROM users ORDER BY created_at ASC',
+    'SELECT user_id, equivalent_domains, custom_equivalent_domains, excluded_global_equivalent_domains, updated_at FROM domain_settings ORDER BY user_id ASC',
+    'SELECT user_id, revision_date FROM user_revisions ORDER BY user_id ASC',
+    'SELECT id, user_id, name, created_at, updated_at FROM folders ORDER BY created_at ASC',
+    'SELECT id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at FROM ciphers ORDER BY created_at ASC',
+    'SELECT id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, encrypted_user_key, encrypted_public_key, encrypted_private_key, supports_prf, created_at, updated_at FROM webauthn_credentials ORDER BY created_at ASC',
+  ];
+  if (includeAttachments) {
+    queries.push('SELECT id, cipher_id, file_name, size, size_name, key FROM attachments ORDER BY cipher_id ASC, id ASC');
+  }
+  const [configRows, userRows, domainSettingsRows, revisionRows, folderRows, cipherRows, accountPasskeyRows, exportedAttachmentRows = []] =
+    (await env.DB.batch<SqlRow>(queries.map((sql) => env.DB.prepare(sql)))).map((result) => result.results || []);
   const exportedConfigRows = sanitizeConfigRowsForExport(configRows);
-  const exportedAttachmentRows = includeAttachments ? attachmentRows : [];
   const attachmentBlobs: BackupManifestAttachmentBlob[] = exportedAttachmentRows.map((row) => {
     const cipherId = String(row.cipher_id || '').trim();
     const attachmentId = String(row.id || '').trim();
+    const sizeBytes = Number(row.size);
+    if (row.size == null || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > LIMITS.attachment.maxFileSizeBytes) {
+      throw new Error('Backup attachment size is invalid or exceeds the restore limit');
+    }
     return {
       cipherId,
       attachmentId,
       blobName: getAttachmentObjectKey(cipherId, attachmentId),
-      sizeBytes: Number(row.size || 0) || 0,
+      sizeBytes,
     };
   });
 
@@ -541,7 +579,7 @@ export async function buildBackupArchive(
   } satisfies BackupManifest;
 
   const files: Record<string, Uint8Array> = {
-    'manifest.json': encoder.encode(JSON.stringify(manifestBase, null, BACKUP_JSON_INDENT)),
+    'manifest.json': encoder.encode(JSON.stringify(manifestBase)),
     'db.json': encoder.encode(JSON.stringify({
       config: exportedConfigRows,
       users: userRows,
@@ -551,7 +589,7 @@ export async function buildBackupArchive(
       ciphers: cipherRows,
       attachments: exportedAttachmentRows,
       webauthn_credentials: accountPasskeyRows,
-    }, null, BACKUP_JSON_INDENT)),
+    })),
   };
 
   await options.progress?.({
@@ -563,7 +601,15 @@ export async function buildBackupArchive(
       : 'txt_backup_archive_progress_package_detail',
     includeAttachments,
   });
+  // Do not publish a backup that this version's importer cannot read.
+  if (files['db.json'].byteLength > MAX_BACKUP_DB_JSON_BYTES) {
+    throw new Error('Backup archive database payload is too large');
+  }
+  if (files['manifest.json'].byteLength + files['db.json'].byteLength > MAX_BACKUP_EXTRACTED_BYTES) {
+    throw new Error('Backup archive expands beyond the current restore limit');
+  }
   const bytes = zipSync(createZipEntries(files));
+  validateArchiveSize(bytes);
   const fileHashPrefix = (await sha256Hex(bytes)).slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
   const backupTimeZone = options.timeZone || 'UTC';
   const fileName = buildBackupFileNameInTimeZone(date, fileHashPrefix, backupTimeZone);

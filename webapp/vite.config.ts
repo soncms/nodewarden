@@ -1,21 +1,27 @@
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { BACKEND_EXACT_PATHS, BACKEND_PATH_PREFIXES } from '../src/backend-paths';
 import preact from '@preact/preset-vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, type Plugin } from 'vite';
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
 
-function buildServiceWorkerSource(precacheUrls: string[], version: string): string {
-  return `const CACHE_VERSION = ${JSON.stringify(`nodewarden-pwa-${version}`)};
+export function buildServiceWorkerSource(precacheUrls: string[], version: string): string {
+  return `const CACHE_VERSION = ${JSON.stringify(`nodewarden-pwa-shell-v2-${version}`)};
 const APP_SHELL_CACHE = \`\${CACHE_VERSION}-shell\`;
 const RUNTIME_CACHE = 'nodewarden-pwa-runtime-v1';
 
 const PRECACHE_URLS = ${JSON.stringify(precacheUrls, null, 2)};
 const CRITICAL_SHELL_URLS = ['/', '/index.html'];
 const STATIC_PATH_RE = /^\\/(?:assets\\/|payment-logos\\/|icon-|logo-|favicon|apple-touch-icon|nodewarden-|manifest\\.webmanifest$)/;
-const NEVER_CACHE_PATH_RE = /^\\/(?:api|identity|setup|config|notifications|icons|\\.well-known|cdn-cgi)(?:\\/|$)/;
+const NETWORK_ONLY_PREFIXES = ${JSON.stringify([...BACKEND_PATH_PREFIXES, '/config', '/setup', '/cdn-cgi'])};
+const NETWORK_ONLY_PATHS = new Set(${JSON.stringify([...BACKEND_EXACT_PATHS])});
+function isNetworkOnly(pathname) {
+  const path = pathname.toLowerCase().replace(/\\/+$/, '');
+  return NETWORK_ONLY_PATHS.has(path) || NETWORK_ONLY_PREFIXES.some(prefix => path === prefix || path.startsWith(prefix + '/'));
+}
 const OFFLINE_FALLBACK_HTML = '<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>NodeWarden</title><style>html,body{height:100%;margin:0;background:#eef4ff;color:#0f172a;font-family:ui-sans-serif,system-ui,sans-serif}.boot-screen{min-height:100%;display:grid;place-items:center;padding:24px;box-sizing:border-box}.boot-card{width:min(420px,100%);display:grid;gap:12px;justify-items:center;padding:28px;border:1px solid rgba(148,163,184,.35);border-radius:22px;background:rgba(255,255,255,.86);box-shadow:0 20px 45px rgba(15,23,42,.1)}.boot-logo{width:74px;height:58px;object-fit:contain}.boot-title{font-weight:700}.boot-sub{color:#475569;text-align:center;font-size:14px;line-height:1.5}</style></head><body><div class="boot-screen"><div class="boot-card"><img class="boot-logo" src="/nodewarden-logo.svg" alt=""><div class="boot-title">NodeWarden</div><div class="boot-sub">Offline cache is not ready on this device. Open NodeWarden once while online, then try offline again.</div></div></div></body></html>';
 
 self.addEventListener('install', (event) => {
@@ -49,17 +55,18 @@ function isSameOriginHttpGet(request) {
 }
 
 function isCacheableResponse(response) {
-  return response && response.ok && (response.type === 'basic' || response.type === 'default');
+  return response && response.ok && !/\\bno-store\\b/i.test(response.headers.get('Cache-Control') || '') && (response.type === 'basic' || response.type === 'default');
 }
 
-async function refreshNavigationCache(request) {
+async function refreshNavigationCache() {
   const cache = await caches.open(APP_SHELL_CACHE);
   try {
-    const response = await fetch(request);
-    if (isCacheableResponse(response)) {
+    // Revalidate the canonical app shell, never a deep link or a signed URL.
+    const response = await fetch('/');
+    if (isCacheableResponse(response) && /^text\\/html(?:;|$)/i.test(response.headers.get('Content-Type') || '')) {
       await cache.put('/', response.clone());
       await cache.put('/index.html', response.clone());
-      await warmStaticDependencies(response.clone());
+      await warmStaticDependencies(response.clone(), cache);
     }
     return response;
   } catch {
@@ -67,7 +74,7 @@ async function refreshNavigationCache(request) {
   }
 }
 
-async function warmStaticDependencies(response) {
+async function warmStaticDependencies(response, shellCache) {
   try {
     const html = await response.text();
     const runtimeCache = await caches.open(RUNTIME_CACHE);
@@ -81,20 +88,21 @@ async function warmStaticDependencies(response) {
       })
       .filter((url) => url && url.origin === self.location.origin && STATIC_PATH_RE.test(url.pathname))
       .map((url) => url.pathname + url.search);
-    await Promise.allSettled(Array.from(new Set(urls)).map((url) => runtimeCache.add(url)));
+    await Promise.allSettled(Array.from(new Set(urls)).map(async (url) => {
+      // Vite bundle URLs are content-addressed; don't fetch them again on every navigation.
+      if (url.startsWith('/assets/') && ((await shellCache.match(url)) || (await runtimeCache.match(url)))) return;
+      await runtimeCache.add(url);
+    }));
     await trimRuntimeCache(runtimeCache, 120);
   } catch {
     // Dependency warming is best-effort; never slow or break navigation for it.
   }
 }
 
-async function appShellNavigation(request) {
+async function appShellNavigation() {
   const cache = await caches.open(APP_SHELL_CACHE);
-  const url = new URL(request.url);
   return (
-    (await cache.match(request, { ignoreSearch: true }))
-    || (await cache.match(url.pathname, { ignoreSearch: true }))
-    || (await cache.match('/'))
+    (await cache.match('/'))
     || (await cache.match('/index.html'))
     || new Response(OFFLINE_FALLBACK_HTML, {
       status: 200,
@@ -105,19 +113,21 @@ async function appShellNavigation(request) {
 
 async function connectorNavigation(request) {
   const runtimeCache = await caches.open(RUNTIME_CACHE);
+  // Connector query parameters are per-session; HTML and scripts are static assets.
+  const cacheKey = new URL(request.url).pathname;
   try {
     const response = await fetch(request);
     if (isCacheableResponse(response)) {
-      await runtimeCache.put(request, response.clone());
+      await runtimeCache.put(cacheKey, response.clone());
       await trimRuntimeCache(runtimeCache, 120);
     }
     return response;
   } catch {
     const shellCache = await caches.open(APP_SHELL_CACHE);
     const cached =
-      (await shellCache.match(request, { ignoreSearch: true }))
-      || (await runtimeCache.match(request, { ignoreSearch: true }))
-      || (await matchLegacyRuntimeCache(request));
+      (await runtimeCache.match(cacheKey))
+      || (await shellCache.match(cacheKey))
+      || (await matchLegacyRuntimeCache(cacheKey));
     return cached || new Response('WebAuthn connector is unavailable while offline.', {
       status: 503,
       headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
@@ -166,19 +176,20 @@ self.addEventListener('fetch', (event) => {
   if (!isSameOriginHttpGet(request)) return;
 
   const url = new URL(request.url);
-  if (NEVER_CACHE_PATH_RE.test(url.pathname)) return;
+  if (isNetworkOnly(url.pathname) || request.headers.has('Authorization')) return;
 
   // Connector navigations are protocol pages, not application routes. They must
   // never be replaced with the SPA shell, even when the device is offline.
-  if (url.pathname.endsWith('-connector.html')) {
+  if (url.pathname.endsWith('-connector.html') ||
+      url.pathname === '/webauthn-connector.js' || url.pathname === '/webauthn-mobile-connector.js') {
     event.respondWith(connectorNavigation(request));
     return;
   }
 
   if (request.mode === 'navigate') {
-    event.respondWith(appShellNavigation(request));
+    event.respondWith(appShellNavigation());
     if (navigator.onLine !== false) {
-      event.waitUntil(refreshNavigationCache(request));
+      event.waitUntil(refreshNavigationCache());
     }
     return;
   }
@@ -205,7 +216,6 @@ function pwaServiceWorkerPlugin(isDemo: boolean): Plugin {
       const urls = new Set<string>([
         '/',
         '/index.html',
-        '/vault',
         '/manifest.webmanifest',
         '/nodewarden-logo.svg',
         '/nodewarden-logo-bg.svg',
@@ -227,7 +237,7 @@ function pwaServiceWorkerPlugin(isDemo: boolean): Plugin {
       }
 
       const sortedUrls = Array.from(buildUrls).sort();
-      const version = buildCacheVersion(isDemo, Array.from(buildUrls).sort());
+      const version = buildCacheVersion(isDemo, sortedUrls);
       this.emitFile({
         type: 'asset',
         fileName: 'sw.js',
@@ -292,6 +302,12 @@ export default defineConfig(({ mode }) => {
         output: {
           codeSplitting: {
             groups: [
+              // Keep the rarely needed word list out of the eager shared chunk.
+              {
+                name: 'fingerprint-wordlist',
+                test: /[\\/]lib[\\/]fingerprint-wordlist\.ts$/,
+                priority: 25,
+              },
               {
                 name: 'shared',
                 minShareCount: 2,

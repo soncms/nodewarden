@@ -178,7 +178,7 @@ export function generatePassword(options: PasswordOptions): string {
   if (options.lowercase) sets.push({ chars: filtered(LOWERCASE, options.avoidAmbiguous), minimum: options.minLowercase });
   if (options.numbers) sets.push({ chars: filtered(DIGITS, options.avoidAmbiguous), minimum: options.minNumbers });
   if (options.special) sets.push({ chars: SPECIAL, minimum: options.minSpecial });
-  if (!sets.length) sets.push({ chars: LOWERCASE, minimum: 1 });
+  if (!sets.length) sets.push({ chars: filtered(LOWERCASE, options.avoidAmbiguous), minimum: 1 });
 
   const required = sets.reduce((total, set) => total + set.minimum, 0);
   const length = Math.max(options.length, required, 5);

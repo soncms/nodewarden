@@ -1,6 +1,7 @@
 import { Env, Cipher, Folder, CipherType } from '../types';
 import { notifyUserVaultSync } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
+import { getOwnedFolderIds } from '../services/owned-folder-ids';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { generateUUID } from '../utils/uuid';
@@ -101,10 +102,12 @@ function normalizeOptionalId(value: unknown): string | null {
   return normalized ? normalized : null;
 }
 
-async function runBatchInChunks(db: D1Database, statements: D1PreparedStatement[], chunkSize: number): Promise<void> {
-  for (let i = 0; i < statements.length; i += chunkSize) {
-    const chunk = statements.slice(i, i + chunkSize);
-    await db.batch(chunk);
+async function runBatchInChunks<T>(
+  db: D1Database, rows: T[], chunkSize: number, prepare: (row: T) => D1PreparedStatement,
+): Promise<void> {
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    // In particular, don't hold the serialized ciphertext for every batch at once.
+    await db.batch(rows.slice(i, i + chunkSize).map(prepare));
   }
 }
 
@@ -119,6 +122,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     importData = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
+  }
+
+  if (!importData || typeof importData !== 'object' || Array.isArray(importData)) {
+    return errorResponse('Import data must be an object', 400);
   }
 
   const folders = Array.isArray(importData.folders) ? importData.folders : [];
@@ -152,18 +159,6 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     folderRows.push(folder);
   }
 
-  if (folderRows.length > 0) {
-    const folderStatements = folderRows.map(folder =>
-      env.DB
-        .prepare(
-          'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
-          'ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, updated_at=excluded.updated_at'
-        )
-        .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
-    );
-    await runBatchInChunks(env.DB, folderStatements, batchChunkSize);
-  }
-
   // Build cipher index -> folder id mapping from relationships
   const cipherFolderMap = new Map<number, string>();
   for (const rel of folderRelationships) {
@@ -173,14 +168,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       cipherFolderMap.set(rel.key, folderId);
     }
   }
-  const existingFolderIds = new Set((await storage.getAllFolders(userId)).map((folder) => folder.id));
+  const requestedFolderIds = ciphers.map((cipher, index) => cipherFolderMap.has(index) ? null
+    : normalizeOptionalId(readAliasedImportProp(cipher, ['folderId', 'FolderId'])));
+  const existingFolderIds = await getOwnedFolderIds(env.DB, userId, requestedFolderIds);
 
   // Create ciphers
   const cipherRows: Cipher[] = [];
   const cipherMapRows: Array<{ index: number; sourceId: string | null; id: string }> = [];
   for (let i = 0; i < ciphers.length; i++) {
     const c = ciphers[i] && typeof ciphers[i] === 'object' ? ciphers[i] : {} as CiphersImportRequest['ciphers'][number];
-    const importedFolderId = normalizeOptionalId(readAliasedImportProp<string | null>(c, ['folderId', 'FolderId']));
+    const importedFolderId = requestedFolderIds[i];
     const folderId = cipherFolderMap.get(i) || (importedFolderId && existingFolderIds.has(importedFolderId) ? importedFolderId : null);
     const sourceIdRaw = String(c?.id ?? '').trim();
     const sourceId = sourceIdRaw || null;
@@ -195,6 +192,23 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const fields = readAliasedImportProp<any[] | null>(c, ['fields', 'Fields']);
     const passwordHistory = readAliasedImportProp<any[] | null>(c, ['passwordHistory', 'PasswordHistory']);
     const key = readAliasedImportProp<string | null>(c, ['key', 'Key']);
+
+    if (key != null && typeof key !== 'string') {
+      return errorResponse(`Cipher ${i + 1}: key must be a string`, 400);
+    }
+    if (c.reprompt != null && c.reprompt !== 0 && c.reprompt !== 1) {
+      return errorResponse(`Cipher ${i + 1}: invalid reprompt`, 400);
+    }
+    if (c.type != null && !Number.isSafeInteger(c.type)) {
+      return errorResponse(`Cipher ${i + 1}: invalid type`, 400);
+    }
+
+    if (fields != null && (!Array.isArray(fields) || fields.some((field) => !field || typeof field !== 'object'))) {
+      return errorResponse(`Cipher ${i + 1}: fields must be an array of objects`, 400);
+    }
+    if (login?.uris != null && (!Array.isArray(login.uris) || login.uris.some((uri: unknown) => !uri || typeof uri !== 'object'))) {
+      return errorResponse(`Cipher ${i + 1}: login URIs must be an array of objects`, 400);
+    }
 
     const cipher: Cipher = {
       ...c,
@@ -278,18 +292,27 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     }
 
     cipherRows.push(cipher);
-    cipherMapRows.push({ index: i, sourceId, id: cipher.id });
+    if (returnCipherMap) cipherMapRows.push({ index: i, sourceId, id: cipher.id });
+  }
+
+  // Finish payload validation before inserting folders or ciphers.
+  if (folderRows.length > 0) {
+    await runBatchInChunks(env.DB, folderRows, batchChunkSize, folder =>
+      env.DB
+        .prepare(
+          'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?)'
+        )
+        .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
+    );
   }
 
   if (cipherRows.length > 0) {
-    const cipherStatements = cipherRows.map(cipher => {
+    await runBatchInChunks(env.DB, cipherRows, batchChunkSize, cipher => {
       const data = JSON.stringify(cipher);
       return env.DB
         .prepare(
           'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
-          'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
-          'ON CONFLICT(id) DO UPDATE SET ' +
-          'user_id=excluded.user_id, type=excluded.type, folder_id=excluded.folder_id, name=excluded.name, notes=excluded.notes, favorite=excluded.favorite, data=excluded.data, reprompt=excluded.reprompt, key=excluded.key, updated_at=excluded.updated_at, archived_at=excluded.archived_at, deleted_at=excluded.deleted_at'
+          'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )
         .bind(
           cipher.id,
@@ -308,7 +331,6 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
           bindNull(cipher.deletedAt)
         );
     });
-    await runBatchInChunks(env.DB, cipherStatements, batchChunkSize);
   }
 
   // Update revision date

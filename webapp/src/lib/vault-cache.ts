@@ -9,6 +9,7 @@ export interface VaultCoreSnapshot {
 interface VaultCoreCacheRecord {
   cacheKey: string;
   revisionStamp: number;
+  fullSyncVerified?: boolean;
   savedAt: number;
   snapshot: VaultCoreSnapshot;
 }
@@ -94,7 +95,13 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string): Promise<Vau
     const request = store.get(normalized);
     request.onsuccess = () => {
       const record = request.result as VaultCoreCacheRecord | undefined;
-      resolve(record ? { ...record, snapshot: sanitizeSnapshotForCache(record.snapshot) } : null);
+      // Older clients sometimes stamped partial mutations with the whole account
+      // revision. Keep their offline contents but revalidate once after upgrade.
+      resolve(record ? {
+        ...record,
+        revisionStamp: record.fullSyncVerified === true ? record.revisionStamp : 0,
+        snapshot: sanitizeSnapshotForCache(record.snapshot),
+      } : null);
     };
     request.onerror = () => resolve(null);
   }));
@@ -111,6 +118,7 @@ export async function saveCachedVaultCoreSnapshot(
     const record: VaultCoreCacheRecord = {
       cacheKey: normalized,
       revisionStamp,
+      fullSyncVerified: revisionStamp > 0,
       savedAt: Date.now(),
       snapshot: sanitizeSnapshotForCache(snapshot),
     };

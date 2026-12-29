@@ -21,7 +21,6 @@ import {
   saveProfileSnapshot,
   revokeCurrentSession,
   getTwoFactorProviderStatus,
-  getVaultRevisionDate,
   saveSession,
   stripProfileSecrets,
 } from '@/lib/api/auth';
@@ -35,7 +34,8 @@ import { clearAuditLogs, getAuditLogSettings, listAdminInvites, listAdminUsers, 
 import { getDomainRules, saveDomainRules } from '@/lib/api/domains';
 import { getSendById, getSends } from '@/lib/api/send';
 import { getCipherById, getFolderById, repairCipherKeyMismatches, repairCipherUriChecksums } from '@/lib/api/vault';
-import { getCachedVaultCoreSnapshot, invalidateVaultCoreSyncSnapshot, loadVaultCoreSyncSnapshot, saveVaultCoreSyncSnapshot } from '@/lib/api/vault-sync';
+import { getCachedVaultCoreSnapshot, invalidateVaultCoreSyncSnapshot, loadVaultCoreSyncSnapshot, savePatchedVaultCoreSnapshot } from '@/lib/api/vault-sync';
+import { auxiliaryRouteData } from '@/lib/route-data';
 import { silentlyRepairBackupSettingsIfNeeded } from '@/lib/backup-settings-repair';
 import {
   parseSignalRTextFrames,
@@ -271,6 +271,8 @@ export default function App() {
   const [vaultDecryptError, setVaultDecryptError] = useState('');
   const [sendsDecryptDone, setSendsDecryptDone] = useState(false);
   const sessionRef = useRef<SessionState | null>(initialBootstrap.session);
+  const sessionEpochRef = useRef(0);
+  const sessionEpoch = sessionEpochRef.current;
   const lockedSessionRetryAttemptRef = useRef(0);
   const silentRefreshVaultRef = useRef<() => Promise<void>>(async () => {});
   const refreshAuthorizedDevicesRef = useRef<() => Promise<void>>(async () => {});
@@ -413,6 +415,13 @@ export default function App() {
   }
 
   function setSession(next: SessionState | null) {
+    const previous = sessionRef.current;
+    // Refreshes can rotate tokens, but old requests must not cross lock, logout,
+    // unlock, or account boundaries, even when the same email signs in again.
+    if (!previous || !next || previous.email !== next.email ||
+      previous.symEncKey !== next.symEncKey || previous.symMacKey !== next.symMacKey) {
+      sessionEpochRef.current++;
+    }
     sessionRef.current = next;
     setSessionState(next);
     saveSession(next);
@@ -431,7 +440,7 @@ export default function App() {
   const authedFetch = useMemo(
     () =>
       createAuthedFetch(
-        () => session,
+        () => sessionEpochRef.current === sessionEpoch ? sessionRef.current : null,
         (next) => {
           setSession(next);
           if (!next) {
@@ -440,7 +449,7 @@ export default function App() {
           }
         }
       ),
-    [session]
+    [sessionEpoch]
   );
   const importAuthedFetch = useMemo(
     () => async (input: string, init?: RequestInit) => {
@@ -561,6 +570,20 @@ export default function App() {
     };
   }, [lockedSessionRefreshError, phase]);
 
+  function clearAuthFormSecrets() {
+    setLoginValues((previous) => ({ ...previous, password: '' }));
+    setRegisterValues((previous) => ({ ...previous, password: '', password2: '', passwordHint: '', inviteCode: '' }));
+    setRecoverValues((previous) => ({ ...previous, password: '', recoveryCode: '' }));
+    setPendingTotp(null);
+    setPendingTotpMode(null);
+    setPendingPasskeyPassword(null);
+    setTotpCode('');
+    setPasskeyPassword('');
+    setUnlockPassword('');
+    setDisableTotpOpen(false);
+    setDisableTotpPassword('');
+  }
+
   async function finalizeLogin(login: CompletedLogin) {
     loginScopedBackupRepairAuthRef.current =
       login.session.accessToken && (login.freshMasterPasswordHash || login.freshUserVerificationToken)
@@ -576,12 +599,7 @@ export default function App() {
     setProfile(login.profile);
     setUnlockPreparing(false);
     setLockedSessionRefreshError('');
-    setPendingTotp(null);
-    setPendingTotpMode(null);
-    setPendingPasskeyPassword(null);
-    setTotpCode('');
-    setPasskeyPassword('');
-    setUnlockPassword('');
+    clearAuthFormSecrets();
     setPhase('app');
     if (location === '/' || location === '/login' || location === '/register' || location === '/lock') {
       navigate('/vault');
@@ -794,6 +812,7 @@ export default function App() {
         pushToast('error', resp.message);
         return;
       }
+      clearAuthFormSecrets();
       setLoginValues({ email: registerValues.email.toLowerCase(), password: '' });
       setPhase('login');
       navigate('/login');
@@ -910,10 +929,8 @@ export default function App() {
     setDecryptedCiphers([]);
     setDecryptedSends([]);
     clearPasswordSecurityCache();
-    setUnlockPassword('');
-    setPendingTotp(null);
-    setPendingTotpMode(null);
-    setTotpCode('');
+    loginScopedBackupRepairAuthRef.current = null;
+    clearAuthFormSecrets();
     setUnlockPreparing(false);
     setLockedSessionRefreshError('');
     setPhase('locked');
@@ -935,8 +952,8 @@ export default function App() {
     clearPasswordSecurityCache();
     setProfile(null);
     setUnlockPreparing(false);
-    setPendingTotp(null);
-    setPendingTotpMode(null);
+    loginScopedBackupRepairAuthRef.current = null;
+    clearAuthFormSecrets();
     setPhase('login');
     navigate('/login');
   }
@@ -1136,36 +1153,45 @@ export default function App() {
     setProfile(profileQuery.data);
   }, [profileQuery.data]);
 
+  const hashPath = hashPathRaw.startsWith('#') ? hashPathRaw.slice(1) : hashPathRaw;
+  const hashPathOnly = String(hashPath || '').split('?')[0].split('#')[0];
+  const trimmedHashPath = hashPathOnly.replace(/^\/+/, '').replace(/\/+$/, '');
+  const normalizedHashPath = trimmedHashPath ? `/${trimmedHashPath}` : '/';
+  const isImportHashRoute = IMPORT_ROUTE_ALIASES.has(normalizedHashPath);
+  const normalizedLocation = normalizeRoutePath(location);
+  const routeLocation = hashPath.startsWith('/') ? normalizedHashPath : normalizedLocation;
+  const effectiveLocation = routeLocation;
   const isAdmin = isAdminProfile(profile);
+  const routeData = auxiliaryRouteData(effectiveLocation, isAdmin);
   const usersQuery = useQuery({
     queryKey: ['admin-users', vaultCacheKey],
     queryFn: () => listAdminUsers(authedFetch),
-    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && isAdmin && vaultInitialDecryptDone,
+    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone && routeData.admin,
     staleTime: 30_000,
   });
   const invitesQuery = useQuery({
     queryKey: ['admin-invites', vaultCacheKey],
     queryFn: () => listAdminInvites(authedFetch),
-    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && isAdmin && vaultInitialDecryptDone,
+    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone && routeData.admin,
     staleTime: 30_000,
   });
   const twoFactorStatusQuery = useQuery({
     queryKey: ['two-factor-status', vaultCacheKey || session?.email],
     queryFn: () => getTwoFactorProviderStatus(authedFetch),
-    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone,
+    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone && routeData.account,
     staleTime: 30_000,
   });
   const authorizedDevicesQuery = useQuery({
     queryKey: ['authorized-devices', vaultCacheKey || session?.email],
     queryFn: () => getAuthorizedDevices(authedFetch),
-    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone,
+    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone && routeData.devices,
     staleTime: 30_000,
   });
   const domainRulesQueryKey = useMemo(() => ['domain-rules', vaultCacheKey || session?.email] as const, [vaultCacheKey, session?.email]);
   const domainRulesQuery = useQuery({
     queryKey: domainRulesQueryKey,
     queryFn: () => getDomainRules(authedFetch),
-    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone,
+    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone && routeData.domains,
     staleTime: 30_000,
   });
 
@@ -1481,16 +1507,10 @@ export default function App() {
     return items.filter((item) => String(item.id || '').trim() !== normalizedId);
   }
 
-  function revisionStampFromIso(value: unknown): number | null {
-    const stamp = new Date(String(value || '').trim()).getTime();
-    return Number.isFinite(stamp) && stamp > 0 ? stamp : null;
-  }
-
   function patchVaultCoreSnapshot(
-    updater: (snapshot: VaultCoreSnapshot) => VaultCoreSnapshot,
-    options?: { revisionStamp?: number | null }
+    updater: (snapshot: VaultCoreSnapshot) => VaultCoreSnapshot
   ): void {
-    if (!vaultCacheKey) return;
+    if (!vaultCacheKey || sessionEpochRef.current !== sessionEpoch) return;
     let nextSnapshot: VaultCoreSnapshot | null = null;
     queryClient.setQueryData(['vault-core', vaultCacheKey], (previous?: VaultCoreSnapshot) => {
       const base = normalizeVaultCoreSnapshot(previous || cachedVaultCore);
@@ -1499,48 +1519,35 @@ export default function App() {
     });
     if (nextSnapshot) {
       setCachedVaultCore(nextSnapshot);
-      void saveVaultCoreSyncSnapshot(vaultCacheKey, nextSnapshot, options?.revisionStamp ?? null);
+      void savePatchedVaultCoreSnapshot(vaultCacheKey, nextSnapshot);
     }
   }
 
-  async function refreshVaultCoreRevisionStamp(): Promise<void> {
-    if (!vaultCacheKey || !session?.accessToken) return;
-    try {
-      const revisionStamp = await getVaultRevisionDate(authedFetch);
-      const currentSnapshot = normalizeVaultCoreSnapshot(
-        queryClient.getQueryData<VaultCoreSnapshot>(['vault-core', vaultCacheKey]) || cachedVaultCore
-      );
-      await saveVaultCoreSyncSnapshot(vaultCacheKey, currentSnapshot, revisionStamp);
-    } catch {
-      // A stale revision stamp only affects the next cache validation; the local resource patch remains valid.
-    }
-  }
-
-  function upsertEncryptedCipher(cipher: Cipher, revisionStamp?: number | null): void {
+  function upsertEncryptedCipher(cipher: Cipher): void {
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       ciphers: upsertById(snapshot.ciphers, cipher),
-    }), { revisionStamp: revisionStamp ?? revisionStampFromIso(cipher.revisionDate) });
+    }));
   }
 
-  function deleteCipherLocally(cipherId: string, revisionStamp?: number | null): void {
+  function deleteCipherLocally(cipherId: string): void {
     const id = String(cipherId || '').trim();
     if (!id) return;
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       ciphers: removeById(snapshot.ciphers, id),
-    }), { revisionStamp });
+    }));
     setDecryptedCiphers((current) => removeById(current, id));
   }
 
-  function upsertEncryptedFolder(folder: VaultFolder, revisionStamp?: number | null): void {
+  function upsertEncryptedFolder(folder: VaultFolder): void {
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       folders: upsertById(snapshot.folders, folder),
-    }), { revisionStamp: revisionStamp ?? revisionStampFromIso(folder.revisionDate) });
+    }));
   }
 
-  function deleteFolderLocally(folderId: string, revisionStamp?: number | null): void {
+  function deleteFolderLocally(folderId: string): void {
     const id = String(folderId || '').trim();
     if (!id) return;
     patchVaultCoreSnapshot((snapshot) => ({
@@ -1549,47 +1556,42 @@ export default function App() {
       ciphers: snapshot.ciphers.map((cipher) => (
         String(cipher.folderId || '').trim() === id ? { ...cipher, folderId: null } : cipher
       )),
-    }), { revisionStamp });
+    }));
     setDecryptedFolders((current) => removeById(current, id));
     setDecryptedCiphers((current) => current.map((cipher) => (
       String(cipher.folderId || '').trim() === id ? { ...cipher, folderId: null } : cipher
     )));
   }
 
-  function upsertEncryptedSend(send: Send, revisionStamp?: number | null): void {
+  function upsertEncryptedSend(send: Send): void {
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       sends: upsertById(snapshot.sends, send),
-    }), { revisionStamp: revisionStamp ?? revisionStampFromIso(send.revisionDate) });
+    }));
     queryClient.setQueryData(sendsQueryKey, (previous?: Send[]) => upsertById(Array.isArray(previous) ? previous : [], send));
   }
 
-  function deleteSendLocally(sendId: string, revisionStamp?: number | null): void {
+  function deleteSendLocally(sendId: string): void {
     const id = String(sendId || '').trim();
     if (!id) return;
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       sends: removeById(snapshot.sends, id),
-    }), { revisionStamp });
+    }));
     queryClient.setQueryData(sendsQueryKey, (previous?: Send[]) => removeById(Array.isArray(previous) ? previous : [], id));
     setDecryptedSends((current) => removeById(current, id));
   }
 
-  async function upsertCipherFromNotification(cipherId: string, revisionStamp?: number | null): Promise<void> {
+  async function upsertCipherFromNotification(cipherId: string): Promise<void> {
     const id = String(cipherId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
     try {
       const encrypted = await getCipherById(authedFetch, id);
-      upsertEncryptedCipher(encrypted, revisionStamp);
-      const result = await decryptVaultCore({
-        folders: [],
-        ciphers: [encrypted],
-        symEncKeyB64: session.symEncKey,
-        symMacKeyB64: session.symMacKey,
-      });
-      const decrypted = result.ciphers[0];
-      if (decrypted) setDecryptedCiphers((current) => upsertById(current, decrypted));
+      if (sessionEpochRef.current !== sessionEpoch) return;
+      // Patching the encrypted query already triggers the scoped decrypt effect.
+      upsertEncryptedCipher(encrypted);
     } catch (error) {
+      if (sessionEpochRef.current !== sessionEpoch) return;
       if ((error as { status?: number }).status === 404) {
         deleteCipherLocally(id);
         return;
@@ -1598,21 +1600,16 @@ export default function App() {
     }
   }
 
-  async function upsertFolderFromNotification(folderId: string, revisionStamp?: number | null): Promise<void> {
+  async function upsertFolderFromNotification(folderId: string): Promise<void> {
     const id = String(folderId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
     try {
       const encrypted = await getFolderById(authedFetch, id);
-      upsertEncryptedFolder(encrypted, revisionStamp);
-      const result = await decryptVaultCore({
-        folders: [encrypted],
-        ciphers: [],
-        symEncKeyB64: session.symEncKey,
-        symMacKeyB64: session.symMacKey,
-      });
-      const decrypted = result.folders[0];
-      if (decrypted) setDecryptedFolders((current) => upsertById(current, decrypted));
+      if (sessionEpochRef.current !== sessionEpoch) return;
+      // Patching the encrypted query already triggers the scoped decrypt effect.
+      upsertEncryptedFolder(encrypted);
     } catch (error) {
+      if (sessionEpochRef.current !== sessionEpoch) return;
       if ((error as { status?: number }).status === 404) {
         deleteFolderLocally(id);
         return;
@@ -1621,21 +1618,16 @@ export default function App() {
     }
   }
 
-  async function upsertSendFromNotification(sendId: string, revisionStamp?: number | null): Promise<void> {
+  async function upsertSendFromNotification(sendId: string): Promise<void> {
     const id = String(sendId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
     try {
       const encrypted = await getSendById(authedFetch, id);
-      upsertEncryptedSend(encrypted, revisionStamp);
-      const sends = await decryptSends({
-        sends: [encrypted],
-        symEncKeyB64: session.symEncKey,
-        symMacKeyB64: session.symMacKey,
-        origin: window.location.origin,
-      });
-      const decrypted = sends[0];
-      if (decrypted) setDecryptedSends((current) => upsertById(current, decrypted));
+      if (sessionEpochRef.current !== sessionEpoch) return;
+      // Patching the encrypted query already triggers the scoped decrypt effect.
+      upsertEncryptedSend(encrypted);
     } catch (error) {
+      if (sessionEpochRef.current !== sessionEpoch) return;
       if ((error as { status?: number }).status === 404) {
         deleteSendLocally(id);
         return;
@@ -1734,12 +1726,6 @@ export default function App() {
           const payload = message?.Payload;
           const payloadRecord = payload && typeof payload === 'object' ? payload as Record<string, unknown> : null;
           const resourceId = String(payloadRecord?.Id || payloadRecord?.id || '').trim();
-          const revisionStamp = revisionStampFromIso(
-            payloadRecord?.RevisionDate
-            || payloadRecord?.revisionDate
-            || message?.Date
-            || message?.date
-          );
           if (updateType === SIGNALR_UPDATE_TYPE_LOG_OUT) {
             logoutNow();
             return;
@@ -1768,27 +1754,27 @@ export default function App() {
             continue;
           }
           if ((updateType === SIGNALR_UPDATE_TYPE_SYNC_CIPHER_CREATE || updateType === SIGNALR_UPDATE_TYPE_SYNC_CIPHER_UPDATE) && resourceId) {
-            void upsertCipherFromNotification(resourceId, revisionStamp);
+            void upsertCipherFromNotification(resourceId);
             continue;
           }
           if (updateType === SIGNALR_UPDATE_TYPE_SYNC_CIPHER_DELETE && resourceId) {
-            deleteCipherLocally(resourceId, revisionStamp);
+            deleteCipherLocally(resourceId);
             continue;
           }
           if ((updateType === SIGNALR_UPDATE_TYPE_SYNC_FOLDER_CREATE || updateType === SIGNALR_UPDATE_TYPE_SYNC_FOLDER_UPDATE) && resourceId) {
-            void upsertFolderFromNotification(resourceId, revisionStamp);
+            void upsertFolderFromNotification(resourceId);
             continue;
           }
           if (updateType === SIGNALR_UPDATE_TYPE_SYNC_FOLDER_DELETE && resourceId) {
-            deleteFolderLocally(resourceId, revisionStamp);
+            deleteFolderLocally(resourceId);
             continue;
           }
           if ((updateType === SIGNALR_UPDATE_TYPE_SYNC_SEND_CREATE || updateType === SIGNALR_UPDATE_TYPE_SYNC_SEND_UPDATE) && resourceId) {
-            void upsertSendFromNotification(resourceId, revisionStamp);
+            void upsertSendFromNotification(resourceId);
             continue;
           }
           if (updateType === SIGNALR_UPDATE_TYPE_SYNC_SEND_DELETE && resourceId) {
-            deleteSendLocally(resourceId, revisionStamp);
+            deleteSendLocally(resourceId);
             continue;
           }
         }
@@ -1862,6 +1848,7 @@ export default function App() {
       }));
     },
     patchEncryptedSends: (updater) => {
+      if (sessionEpochRef.current !== sessionEpoch) return;
       let nextSends: Send[] = [];
       patchVaultCoreSnapshot((snapshot) => {
         nextSends = updater(snapshot.sends);
@@ -1872,10 +1859,9 @@ export default function App() {
       });
       queryClient.setQueryData(sendsQueryKey, nextSends);
     },
-    patchDecryptedCiphers: setDecryptedCiphers,
-    patchDecryptedFolders: setDecryptedFolders,
-    patchDecryptedSends: setDecryptedSends,
-    refreshVaultRevisionStamp: refreshVaultCoreRevisionStamp,
+    patchDecryptedCiphers: (updater) => { if (sessionEpochRef.current === sessionEpoch) setDecryptedCiphers(updater); },
+    patchDecryptedFolders: (updater) => { if (sessionEpochRef.current === sessionEpoch) setDecryptedFolders(updater); },
+    patchDecryptedSends: (updater) => { if (sessionEpochRef.current === sessionEpoch) setDecryptedSends(updater); },
   });
   const accountSecurityActions = useAccountSecurityActions({
     authedFetch,
@@ -1906,7 +1892,8 @@ export default function App() {
 
   refreshAuthorizedDevicesRef.current = async () => {
     if (!vaultInitialDecryptDone) return;
-    await authorizedDevicesQuery.refetch();
+    if (routeData.devices) await authorizedDevicesQuery.refetch();
+    else await queryClient.invalidateQueries({ queryKey: ['authorized-devices', vaultCacheKey || session?.email], exact: true, refetchType: 'none' });
   };
   refreshPendingAuthRequestsRef.current = async () => {
     if (!vaultInitialDecryptDone || !(profile?.email || session?.email)) return;
@@ -1914,14 +1901,6 @@ export default function App() {
     await pendingAuthRequestsQuery.refetch();
   };
 
-  const hashPath = hashPathRaw.startsWith('#') ? hashPathRaw.slice(1) : hashPathRaw;
-  const hashPathOnly = String(hashPath || '').split('?')[0].split('#')[0];
-  const trimmedHashPath = hashPathOnly.replace(/^\/+/, '').replace(/\/+$/, '');
-  const normalizedHashPath = trimmedHashPath ? `/${trimmedHashPath}` : '/';
-  const isImportHashRoute = IMPORT_ROUTE_ALIASES.has(normalizedHashPath);
-  const normalizedLocation = normalizeRoutePath(location);
-  const routeLocation = hashPath.startsWith('/') ? normalizedHashPath : normalizedLocation;
-  const effectiveLocation = routeLocation;
   const publicSendMatch = effectiveLocation.match(/^\/send\/([^/]+)(?:\/([^/]+))?\/?$/i);
   const isRecoverTwoFactorRoute = effectiveLocation === '/recover-2fa';
   const isPublicSendRoute = !!publicSendMatch;

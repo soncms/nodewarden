@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 type SqliteInput = null | number | bigint | string | NodeJS.ArrayBufferView;
 
 export function createSqliteD1(database: DatabaseSync): { db: D1Database; batchCalls: () => number } {
-  const batchExecutors = new WeakMap<object, () => Promise<unknown>>();
+  const batchExecutors = new WeakMap<object, () => unknown>();
   let batchCallCount = 0;
 
   function prepare(sql: string): D1PreparedStatement {
@@ -26,11 +26,11 @@ export function createSqliteD1(database: DatabaseSync): { db: D1Database; batchC
       }),
     };
 
-    batchExecutors.set(statement, async () => {
+    batchExecutors.set(statement, () => {
       if (sql.trimStart().toUpperCase().startsWith('SELECT')) {
-        return statement.all();
+        return { results: database.prepare(sql).all(...bindings) };
       }
-      return statement.run();
+      return { meta: { changes: Number(database.prepare(sql).run(...bindings).changes) } };
     });
 
     return statement as unknown as D1PreparedStatement;
@@ -41,12 +41,21 @@ export function createSqliteD1(database: DatabaseSync): { db: D1Database; batchC
     batch: async (statements: D1PreparedStatement[]) => {
       batchCallCount += 1;
       const results: unknown[] = [];
-      for (const statement of statements) {
-        const execute = batchExecutors.get(statement);
-        if (!execute) throw new Error('Statement was not prepared by this test database');
-        results.push(await execute());
+      // D1 batches are transactional. Execute synchronously in this adapter so
+      // a concurrent fake request cannot see a partially applied batch.
+      database.exec('SAVEPOINT d1_batch');
+      try {
+        for (const statement of statements) {
+          const execute = batchExecutors.get(statement);
+          if (!execute) throw new Error('Statement was not prepared by this test database');
+          results.push(execute());
+        }
+        database.exec('RELEASE d1_batch');
+        return results as D1Result[];
+      } catch (error) {
+        database.exec('ROLLBACK TO d1_batch; RELEASE d1_batch');
+        throw error;
       }
-      return results as D1Result[];
     },
   } as unknown as D1Database;
 

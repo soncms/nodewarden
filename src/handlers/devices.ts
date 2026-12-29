@@ -415,7 +415,6 @@ export async function handleDeleteDevice(
   const deleted = await storage.deleteDevice(userId, normalized);
   if (deleted) {
     await unregisterMobilePushDevice(env, device?.pushUuid);
-    AuthService.invalidateDeviceCache(userId, normalized);
     notifyUserLogout(env, userId, normalized);
   }
   await writeAuditEvent(storage, {
@@ -467,6 +466,7 @@ export async function handleDeleteAllDevices(request: Request, env: Env, userId:
   const storage = new StorageService(env.DB);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  const before = { ...user };
 
   let masterPasswordHash = '';
   try {
@@ -484,15 +484,11 @@ export async function handleDeleteAllDevices(request: Request, env: Env, userId:
     return errorResponse('Invalid password', 400);
   }
 
-  const [removedTrusted, removedSessions, removedDevices] = await Promise.all([
-    storage.deleteTrustedTwoFactorTokensByUserId(userId),
-    storage.deleteRefreshTokensByUserId(userId),
-    storage.deleteDevicesByUserId(userId),
-  ]);
   user.securityStamp = generateUUID();
   user.updatedAt = new Date().toISOString();
-  await storage.saveUser(user);
-  AuthService.invalidateUserCache(userId);
+  const removed = await storage.clearDeviceSessions(before, user);
+  if (!removed) return errorResponse('Account changed. Refresh and try again.', 409);
+  const { removedTrusted, removedSessions, removedDevices } = removed;
   notifyUserLogout(env, userId, null);
   await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -589,11 +585,7 @@ export async function handleUntrustDevices(
   const body = await readJsonBody(request);
   const storage = new StorageService(env.DB);
   const devices = Array.isArray(body?.devices) ? body.devices.map((id: unknown) => normalizeIdentifier(String(id))) : [];
-  const removed = await storage.clearDeviceKeys(userId, devices);
-  for (const deviceIdentifier of devices) {
-    if (!deviceIdentifier) continue;
-    await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceIdentifier);
-  }
+  const removed = await storage.revokeDeviceTrust(userId, devices);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.revoke_batch',
@@ -644,7 +636,6 @@ export async function handleDeactivateDevice(
   const deleted = await storage.deleteDevice(userId, normalized);
   if (deleted) {
     await unregisterMobilePushDevice(env, device?.pushUuid);
-    AuthService.invalidateDeviceCache(userId, normalized);
     notifyUserLogout(env, userId, normalized);
   }
   await writeAuditEvent(storage, {

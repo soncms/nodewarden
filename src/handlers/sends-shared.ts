@@ -202,10 +202,13 @@ function normalizeSendDataSizeField(data: Record<string, unknown>): Record<strin
   return normalized;
 }
 
-export function isSendAvailable(send: Send): boolean {
+export function isSendAvailable(send: Send, access: 'new' | 'reservedFile' = 'new'): boolean {
   const now = Date.now();
 
-  if (send.maxAccessCount !== null && send.accessCount >= send.maxAccessCount) {
+  // A file download URL has already consumed one slot when issued. At equality
+  // only that signed, one-time URL may redeem it, not a new access request.
+  if (send.maxAccessCount !== null && (send.accessCount > send.maxAccessCount
+    || (send.accessCount === send.maxAccessCount && access === 'new'))) {
     return false;
   }
 

@@ -113,7 +113,9 @@ export async function handleNotificationsHub(request: Request, env: Env): Promis
   const userId = payload.sub;
   const id = env.NOTIFICATIONS_HUB.idFromName(userId);
   const stub = env.NOTIFICATIONS_HUB.get(id);
+  // Never forward caller-supplied routing fields or access tickets to the hub.
   const forwardedUrl = new URL(request.url);
+  forwardedUrl.search = '';
   forwardedUrl.searchParams.set('nw_uid', userId);
   if (payload.did) {
     forwardedUrl.searchParams.set('nw_did', payload.did);
@@ -137,7 +139,9 @@ export async function handleAnonymousNotificationsHub(request: Request, env: Env
 
   const id = env.NOTIFICATIONS_HUB.idFromName(authRequestId);
   const stub = env.NOTIFICATIONS_HUB.get(id);
+  // Never forward caller-supplied routing fields or access tickets to the hub.
   const forwardedUrl = new URL(request.url);
+  forwardedUrl.search = '';
   forwardedUrl.searchParams.set('nw_auth_request_id', authRequestId);
   return stub.fetch(new Request(forwardedUrl.toString(), request));
 }
