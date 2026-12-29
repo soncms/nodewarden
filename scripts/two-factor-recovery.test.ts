@@ -54,7 +54,7 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
     const submit = (code: string) => handler(new Request(`http://localhost${path}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(login ? {
-        grant_type: 'password', username: user.email, password: 'test-verifier',
+        grant_type: 'password', client_id: 'mobile', username: user.email, password: 'test-verifier',
         twoFactorProvider: '8', twoFactorToken: code, twoFactorRemember: '1', deviceIdentifier: device.deviceIdentifier,
       } : { email: user.email, masterPasswordHash: 'test-verifier', recoveryCode: code }),
     }), env);
@@ -68,6 +68,11 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
     assert.notEqual(user.securityStamp, 'before-recovery');
     assert.equal(user.totpSecret, null);
     assert.equal(rememberDevice.mock.callCount(), 0);
-    if (login) assert.equal(Object.hasOwn(await response.json() as object, 'TwoFactorToken'), false);
+    if (login) {
+      const token = await response.json() as { refresh_token?: string; scope?: string; TwoFactorToken?: string };
+      assert.equal(token.refresh_token, 'refresh-token');
+      assert.equal(token.scope, 'api offline_access');
+      assert.equal(Object.hasOwn(token, 'TwoFactorToken'), false);
+    }
   });
 }

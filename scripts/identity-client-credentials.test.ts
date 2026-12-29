@@ -54,4 +54,21 @@ test('client credentials tokens use API scope without issuing refresh tokens', a
   assert.equal(token.access_token, 'synthetic-access-token');
   assert.equal(Object.hasOwn(token, 'refresh_token'), false);
   assert.equal(generateRefreshToken.mock.callCount(), 0);
+
+  const webSessionResponse = await handleToken(new Request('https://vault.example.test/identity/connect/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'CF-Connecting-IP': '192.0.2.10',
+      'X-NodeWarden-Web-Session': '1',
+    },
+    body: form,
+  }), env);
+  assert.equal(webSessionResponse.status, 200);
+  const webSessionToken = await webSessionResponse.json() as Record<string, unknown>;
+  assert.equal(webSessionToken.web_session, true);
+  assert.equal(webSessionToken.scope, 'api');
+  assert.equal(Object.hasOwn(webSessionToken, 'refresh_token'), false);
+  assert.match(webSessionResponse.headers.get('Set-Cookie') || '', /nodewarden_web_refresh/);
+  assert.equal(generateRefreshToken.mock.callCount(), 1);
 });

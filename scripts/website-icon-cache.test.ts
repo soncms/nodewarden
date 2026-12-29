@@ -18,8 +18,10 @@ test('validated website icons are cached by normalized host after rate limiting'
   });
   const originalFetch = globalThis.fetch;
   let upstreamRequests = 0;
+  let upstreamStatus: 200 | 404 = 200;
   globalThis.fetch = async () => {
     upstreamRequests += 1;
+    if (upstreamStatus === 404) return new Response(null, { status: 404 });
     return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
       headers: { 'Content-Type': 'image/png' },
     });
@@ -57,8 +59,20 @@ test('validated website icons are cached by normalized host after rate limiting'
   assert.equal(first?.status, 200);
   await Promise.all(scheduledWrites);
   const second = await requestIcon('/icons/EXAMPLE.TEST./icon.png');
-
   assert.equal(second?.status, 200);
   assert.equal(upstreamRequests, 1);
-  assert.equal(rateLimitChecks, 2);
+
+  upstreamStatus = 404;
+  const missing = await requestIcon('/icons/example.test/icon.png?fallback=404');
+  assert.equal(missing?.status, 404);
+  assert.equal(missing?.headers.get('Cache-Control'), 'public, max-age=300');
+  await Promise.all(scheduledWrites);
+  const cachedMissing = await requestIcon('/icons/EXAMPLE.TEST./icon.png?fallback=404');
+  assert.equal(cachedMissing?.status, 404);
+  assert.equal(upstreamRequests, 3);
+
+  const defaultFallback = await requestIcon('/icons/example.test/icon.png');
+  assert.equal(defaultFallback?.status, 200);
+  assert.equal(upstreamRequests, 3);
+  assert.equal(rateLimitChecks, 5);
 });
