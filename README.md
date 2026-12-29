@@ -63,6 +63,8 @@
 - ✅ Linux desktop
 - ⚠️ macOS desktop not fully verified yet
 
+To protect older cached Web Vault bundles, `DELETE /api/ciphers/:id` keeps its legacy behavior: active items move to Trash, while already-trashed items are purged. Consequently, the Bitwarden CLI's `delete item <id> --permanent` request on an active item moves it to Trash; run the permanent delete again after it is trashed to purge it. The current Web Vault uses `PUT /api/ciphers/:id/delete` for ordinary deletion and its explicit permanent-delete endpoint for purging.
+
 ---
 
 ## Visual quick deploy

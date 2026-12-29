@@ -7,7 +7,8 @@ import { handlePublicUploadAttachment } from '../src/handlers/attachments';
 import { cipherToResponse } from '../src/handlers/ciphers';
 import { bytesToBase64, encryptBw, decryptStr } from '../webapp/src/lib/crypto';
 import { decryptSingleCipher } from '../webapp/src/lib/decrypt-cipher';
-import { updateCipher, buildCipherImportPayload, repairCipherKeyMismatches } from '../webapp/src/lib/api/vault';
+import { updateCipher, deleteCipher, permanentDeleteCipher, buildCipherImportPayload, repairCipherKeyMismatches } from '../webapp/src/lib/api/vault';
+import type { AuthedFetch } from '../webapp/src/lib/api/shared';
 import { importCipherToDraft } from '../webapp/src/lib/app-support';
 import { draftFromCipher } from '../webapp/src/components/vault/vault-page-helpers';
 import { t as translate } from '../webapp/src/lib/i18n';
@@ -240,13 +241,46 @@ for (const [path, method] of [['/api/ciphers', 'DELETE'], ['/api/ciphers/delete-
   });
 }
 
-test('soft-delete route moves an item to trash; root DELETE permanently deletes an active item', async (ctx) => {
+test('Web Vault delete API uses the reversible soft-delete endpoint', async (ctx) => {
   const f = await fixture(ctx);
-  assert.equal((await f.route(`/api/ciphers/${id}/delete`, 'PUT')).status, 200);
+  const calls: { path: string; method: string }[] = [];
+  const authedFetch: AuthedFetch = async (input, init) => {
+    const path = new URL(input, 'https://vault.example.test').pathname;
+    const method = String(init?.method || 'GET');
+    calls.push({ path, method });
+    return f.route(path, method);
+  };
+  const deleted = await deleteCipher(authedFetch, id);
+  assert.deepEqual(calls, [{ path: `/api/ciphers/${id}/delete`, method: 'PUT' }]);
+  assert.equal(deleted.id, id);
   assert.ok((await f.storage.getCipherForUser(id, owner))?.deletedAt);
-  assert.equal((await f.route(`/api/ciphers/${id}/restore`, 'PUT')).status, 200);
-  assert.equal((await f.storage.getCipherForUser(id, owner))?.deletedAt, null);
-  assert.equal((await f.route(`/api/ciphers/${id}`, 'DELETE')).status, 204);
+});
+
+test('legacy root DELETE soft-deletes active items and permanently deletes trashed items', async (ctx) => {
+  const f = await fixture(ctx);
+  const softDeleted = await f.route(`/api/ciphers/${id}`, 'DELETE');
+  assert.equal(softDeleted.status, 200);
+  assert.ok((await f.storage.getCipherForUser(id, owner))?.deletedAt);
+  assert.equal((await softDeleted.json() as any).id, id);
+
+  const permanentlyDeleted = await f.route(`/api/ciphers/${id}`, 'DELETE');
+  assert.equal(permanentlyDeleted.status, 204);
+  assert.equal(await f.storage.getCipherForUser(id, owner), null);
+});
+
+test('Web Vault permanent-delete API permanently deletes an active item', async (ctx) => {
+  const f = await fixture(ctx);
+  const calls: { path: string; method: string }[] = [];
+  const authedFetch: AuthedFetch = async (input, init) => {
+    const path = new URL(input, 'https://vault.example.test').pathname;
+    const method = String(init?.method || 'GET');
+    calls.push({ path, method });
+    return f.route(path, method);
+  };
+
+  await permanentDeleteCipher(authedFetch, id);
+
+  assert.deepEqual(calls, [{ path: `/api/ciphers/${id}/delete`, method: 'DELETE' }]);
   assert.equal(await f.storage.getCipherForUser(id, owner), null);
 });
 

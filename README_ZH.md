@@ -63,6 +63,8 @@
 - ✅ Linux 桌面端
 - ⚠️ macOS 桌面端尚未完整验证
 
+为保护仍在使用旧版缓存 Web Vault 的用户，`DELETE /api/ciphers/:id` 保留旧行为：活动项目移入回收站，已在回收站的项目才会被永久删除。因此，Bitwarden CLI 对活动项目执行 `delete item <id> --permanent` 时会先将其移入回收站；如需彻底清除，请在项目进入回收站后再次执行永久删除。新版 Web Vault 普通删除使用 `PUT /api/ciphers/:id/delete`，永久删除则使用专用接口。
+
 ---
 
 ## 可视化快速部署
