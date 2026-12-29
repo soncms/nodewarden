@@ -101,7 +101,7 @@ async function enforceRequestBodyLimit(
   });
 }
 
-export async function handleRequest(request: Request, env: Env): Promise<Response> {
+export async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
@@ -163,7 +163,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return errorResponse('Server configuration error: JWT_SECRET is not set or too weak', 500);
     }
 
-    const publicResponse = await handlePublicRoute(request, env, path, method, enforcePublicRateLimit);
+    const publicResponse = await handlePublicRoute(request, env, path, method, enforcePublicRateLimit, ctx);
     if (publicResponse) return publicResponse;
 
     const auth = new AuthService(env);

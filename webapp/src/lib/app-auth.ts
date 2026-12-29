@@ -72,7 +72,6 @@ export interface InitialAppBootstrapState {
 export interface CompletedLogin {
   session: SessionState;
   profile: Profile;
-  profilePromise: Promise<Profile>;
   freshMasterPasswordHash?: string | null;
   freshUserVerificationToken?: string | null;
 }
@@ -476,10 +475,6 @@ export async function completeLogin(
     email: normalizedEmail,
     authMode: token.web_session ? 'web-cookie' : 'token',
   };
-  const tempFetch = createAuthedFetch(
-    () => baseSession,
-    () => {}
-  );
   const profile = buildTransientProfile(token, normalizedEmail, fallbackProfile);
   if (!profile.key) {
     throw new Error('Missing profile key');
@@ -494,7 +489,6 @@ export async function completeLogin(
   return {
     session: { ...baseSession, ...keys },
     profile,
-    profilePromise: getProfile(tempFetch),
     freshMasterPasswordHash: freshMasterPasswordHash || null,
     freshUserVerificationToken: readTokenUserVerificationToken(token),
   };
@@ -520,10 +514,6 @@ async function completeLoginWithVaultKeys(
     email: normalizedEmail,
     authMode: token.web_session ? 'web-cookie' : 'token',
   };
-  const tempFetch = createAuthedFetch(
-    () => baseSession,
-    () => {}
-  );
   const profile = buildTransientProfile(token, normalizedEmail, fallbackProfile);
   saveOfflineUnlockRecord({
     email: normalizedEmail,
@@ -534,7 +524,6 @@ async function completeLoginWithVaultKeys(
   return {
     session: { ...baseSession, ...keys },
     profile,
-    profilePromise: getProfile(tempFetch),
     freshMasterPasswordHash: freshMasterPasswordHash || null,
     freshUserVerificationToken: readTokenUserVerificationToken(token),
   };
@@ -720,7 +709,6 @@ export async function performUnlock(
         login: {
           session: offline.session,
           profile: offline.profile,
-          profilePromise: Promise.resolve(offline.profile),
           freshMasterPasswordHash: null,
         },
       };

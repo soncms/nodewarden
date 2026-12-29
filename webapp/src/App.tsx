@@ -570,6 +570,8 @@ export default function App() {
             userVerificationToken: login.freshUserVerificationToken || null,
           }
         : null;
+    const profileCacheKey = String(login.profile.id || login.session.email).trim();
+    queryClient.removeQueries({ queryKey: ['profile', profileCacheKey], exact: true });
     setSession(login.session);
     setProfile(login.profile);
     setUnlockPreparing(false);
@@ -584,15 +586,6 @@ export default function App() {
     if (location === '/' || location === '/login' || location === '/register' || location === '/lock') {
       navigate('/vault');
     }
-    void (async () => {
-      try {
-        const hydratedProfile = await login.profilePromise;
-        if (sessionRef.current?.accessToken !== login.session.accessToken) return;
-        setProfile(hydratedProfile);
-      } catch {
-        // Keep the in-memory transient profile for the current session.
-      }
-    })();
   }
 
   async function handleLogin() {

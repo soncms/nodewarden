@@ -209,6 +209,37 @@ function iconResponse(body: BodyInit | null, contentType: string | null): Respon
   });
 }
 
+function websiteIconCacheKey(request: Request, host: string, fallbackMode: 'default' | 'not-found'): Request {
+  const url = new URL(request.url);
+  url.pathname = `/icons/${encodeURIComponent(host)}/icon.png`;
+  url.search = fallbackMode === 'not-found' ? '?fallback=404' : '';
+  return new Request(url.toString());
+}
+
+async function readCachedWebsiteIcon(cacheKey: Request): Promise<Response | null> {
+  try {
+    return (await caches.default.match(cacheKey)) || null;
+  } catch (error) {
+    console.warn('Website icon cache read failed:', error);
+    return null;
+  }
+}
+
+async function cacheWebsiteIcon(cacheKey: Request, response: Response, ctx?: ExecutionContext): Promise<void> {
+  try {
+    const write = caches.default.put(cacheKey, response.clone()).catch((error) => {
+      console.warn('Website icon cache write failed:', error);
+    });
+    if (ctx) {
+      ctx.waitUntil(write);
+    } else {
+      await write;
+    }
+  } catch (error) {
+    console.warn('Website icon cache write failed:', error);
+  }
+}
+
 async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default' | 'not-found' = 'default'): Promise<Response> {
   if (!isWebsiteIconProxyEnabled(env)) {
     return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
@@ -290,7 +321,8 @@ export async function handlePublicRoute(
   env: Env,
   path: string,
   method: string,
-  enforcePublicRateLimit: PublicRateLimiter
+  enforcePublicRateLimit: PublicRateLimiter,
+  ctx?: ExecutionContext
 ): Promise<Response | null> {
   if (path === '/.well-known/appspecific/com.chrome.devtools.json' && method === 'GET') {
     return new Response('{}', {
@@ -332,7 +364,16 @@ export async function handlePublicRoute(
     const blocked = await enforcePublicRateLimit('public-icon', LIMITS.rateLimit.publicIconRequestsPerMinute);
     if (blocked) return blocked;
     const fallbackMode = new URL(request.url).searchParams.get('fallback') === '404' ? 'not-found' : 'default';
-    return handleWebsiteIcon(env, iconMatch[1], fallbackMode);
+    const host = normalizeIconHost(iconMatch[1]);
+    if (!host) return handleWebsiteIcon(env, iconMatch[1], fallbackMode);
+    const cacheKey = websiteIconCacheKey(request, host, fallbackMode);
+    const cached = await readCachedWebsiteIcon(cacheKey);
+    if (cached) return cached;
+    const response = await handleWebsiteIcon(env, host, fallbackMode);
+    if (response.status === 200 || response.status === 404) {
+      await cacheWebsiteIcon(cacheKey, response, ctx);
+    }
+    return response;
   }
 
   const publicAttachmentMatch = path.match(/^\/api\/attachments\/([a-f0-9-]+)\/([a-f0-9-]+)$/i);

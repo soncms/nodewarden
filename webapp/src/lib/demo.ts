@@ -1169,7 +1169,6 @@ export function createDemoCompletedLogin(emailInput: string = ''): CompletedLogi
   return {
     session,
     profile,
-    profilePromise: Promise.resolve(profile),
   };
 }
 

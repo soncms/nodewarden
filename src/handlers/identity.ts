@@ -819,7 +819,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     await rateLimit.clearLoginAttempts(loginIdentifier);
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
-    const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
+    const webSession = shouldUseWebSession(request);
+    const refreshToken = webSession
+      ? await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body))
+      : null;
     const accountKeys = buildAccountKeys(user);
     const userDecryptionOptions = buildUserDecryptionOptions(user);
     await safeWriteAuditEvent(env, {
@@ -842,7 +845,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       access_token: accessToken,
       expires_in: LIMITS.auth.accessTokenTtlSeconds,
       token_type: 'Bearer',
-      ...(shouldUseWebSession(request) ? { web_session: true } : { refresh_token: refreshToken }),
+      ...(webSession ? { web_session: true } : {}),
       Key: user.key,
       PrivateKey: user.privateKey,
       AccountKeys: accountKeys,
@@ -855,14 +858,14 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       ResetMasterPassword: false,
       MasterPasswordPolicy: masterPasswordPolicyResponse(),
       ApiUseKeyConnector: false,
-      scope: 'api offline_access',
+      scope: 'api',
       unofficialServer: true,
       UserDecryptionOptions: userDecryptionOptions,
       userDecryptionOptions: userDecryptionOptions,
     };
 
     const baseResponse = identityJsonResponse(response);
-    return shouldUseWebSession(request)
+    return webSession
       ? withWebRefreshCookie(request, baseResponse, refreshToken)
       : baseResponse;
 
