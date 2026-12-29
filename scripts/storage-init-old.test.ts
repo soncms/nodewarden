@@ -16,6 +16,7 @@ test('outdated D1 schema is upgraded while preserving existing user data', async
       ('synthetic-user', 'synthetic@example.test', 'synthetic-hash', 'encrypted-user-key', 0, 600000, 'stamp', 'admin', '2024-01-01', '2024-01-01');
     INSERT OR REPLACE INTO config (key, value) VALUES ('schema.version', 'outdated');
     DROP TABLE webauthn_challenges;
+    DROP TABLE pending_blob_deletes;
   `);
   const { db } = createSqliteD1(sqlite);
 
@@ -32,5 +33,6 @@ test('outdated D1 schema is upgraded while preserving existing user data', async
     key: 'encrypted-user-key',
   });
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'webauthn_challenges'").get().count, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM pending_blob_deletes').get().count, 0);
   assert.notEqual(sqlite.prepare("SELECT value FROM config WHERE key = 'schema.version'").get().value, 'outdated');
 });

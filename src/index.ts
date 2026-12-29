@@ -6,6 +6,7 @@ import { StorageService } from './services/storage';
 import { ensurePushInstallationCredentials } from './services/push-relay';
 import { applyCors, jsonResponse } from './utils/response';
 import { runScheduledBackupIfDue } from './handlers/backup';
+import { drainAccountBlobDeletes } from './services/account-blob-cleanup';
 import {
   isBackendRequestPath,
   isWebVaultHidden,
@@ -133,6 +134,9 @@ export default {
       return;
     }
     schedulePushInstallationInitialization(env, ctx);
+    ctx.waitUntil(drainAccountBlobDeletes(env).catch(() => {
+      console.error('Scheduled account file cleanup failed. Pending deletes will be retried.');
+    }));
     ctx.waitUntil(runScheduledBackupIfDue(env).catch((error) => {
       console.error('Scheduled backup failed:', error);
     }));

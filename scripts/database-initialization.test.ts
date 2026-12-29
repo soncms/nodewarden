@@ -20,7 +20,7 @@ test('concurrent database initialization retries after rejection and timeout', a
       if (batchCalls === 2) await stalledProbe;
       return [
         { results: [] },
-        { results: [{ schema_version: STORAGE_SCHEMA_VERSION, required_table_count: 4 }] },
+        { results: [{ schema_version: STORAGE_SCHEMA_VERSION, required_table_count: 5 }] },
       ];
     },
     prepare: (sql: string) => {

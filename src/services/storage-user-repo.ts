@@ -267,8 +267,3 @@ export async function createInvitedUser(db: D1Database, safeBind: SafeBind, user
   ]);
   return insert.meta.changes === 1;
 }
-
-export async function deleteUserById(db: D1Database, id: string): Promise<boolean> {
-  const result = await db.prepare('DELETE FROM users WHERE id = ?').bind(id).run();
-  return (result.meta.changes ?? 0) > 0;
-}

@@ -13,7 +13,13 @@ Replacement deletes and repopulates the whitelist of backed-up data. Not all ser
 - When an incoming attachment would reuse a live D1 attachment key, matching ciphertext can be reused without rewriting it. A changed, unreadable, or skipped incoming blob at a live key fails the replacement. Restore that backup to a new isolated instance instead. Existing live bytes are not rolled back from a copy.
 - After an unsuccessful restore, brand-new uploaded objects with no committed DB reference may remain. Do not bulk-delete the bucket or infer an object's safety to delete from its age. After a successful replacement, deliberately excluded items may be removed; review the selected backup's attachment scope first.
 
-## If an interrupted restore appears stuck
+## Account deletion and file cleanup
+
+Admin deletion queues attachment and File Send keys in `pending_blob_deletes` in the same D1 batch that removes the account. A failed batch leaves the files untouched. A `204` indicates completion. A `202` means the account is deleted and file cleanup is still pending. Do not repeat the account deletion. The existing five-minute cron retries up to 32 files per invocation. Keep the original storage binding in place until its queue drains. Inspect the backlog with `SELECT backend, attempts, COUNT(*) FROM pending_blob_deletes GROUP BY backend, attempts`.
+
+The queue stays local and is excluded from backup archives. Cleanup shares the restore gate and checks for live references before deleting files, including keys reused by a restore. Jobs left after a failed acknowledgement are safe to retry. The gate owner records `account-cleanup` or `restore`. If a Worker stops abruptly while holding the gate, follow the recovery steps below. Do not clear pending jobs manually.
+
+## If an interrupted restore or cleanup appears stuck
 
 The gate deliberately **does not expire**: a slow or suspended job must not be evicted while it could still write to shared staging tables or attachment keys. An old timestamp is not proof that the owner stopped.
 

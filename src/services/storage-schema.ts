@@ -10,6 +10,12 @@
 //   contract in src/services/backup-archive.ts and backup-import.ts.
 // - Keep statements idempotent; D1 may execute them again on later requests.
 const SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS pending_blob_deletes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, backend TEXT NOT NULL, kind TEXT NOT NULL,
+    parent_id TEXT NOT NULL CHECK(length(parent_id) > 0 AND instr(parent_id, '/') = 0),
+    file_id TEXT NOT NULL CHECK(length(file_id) > 0 AND instr(file_id, '/') = 0),
+    attempts INTEGER NOT NULL DEFAULT 0)`,
+  'CREATE INDEX IF NOT EXISTS idx_pending_blob_deletes ON pending_blob_deletes(backend, attempts, id)',
   'CREATE TABLE IF NOT EXISTS users (' +
   'id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT, master_password_hint TEXT, master_password_hash TEXT NOT NULL, ' +
   'key TEXT NOT NULL, private_key TEXT, public_key TEXT, kdf_type INTEGER NOT NULL, ' +

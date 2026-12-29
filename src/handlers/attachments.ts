@@ -1,6 +1,7 @@
 import { Env, Attachment, Cipher } from '../types';
 import { notifyUserCipherUpdate, notifyUserVaultSync } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
+import { queueOrphanedUpload } from '../services/account-blob-cleanup';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
 import { generateUUID } from '../utils/uuid';
@@ -139,6 +140,10 @@ async function processAttachmentUpload(
       return errorResponse(`File too large. Maximum size is ${Math.floor(maxFileSize / (1024 * 1024))}MB`, 413);
     }
     return errorResponse('Attachment storage is not configured', 500);
+  }
+
+  if (await queueOrphanedUpload(env, 'attachment', cipherId, attachment.id)) {
+    return errorResponse('Attachment reservation no longer exists', 409);
   }
 
   // The metadata response already supplied the cipher revision used by the

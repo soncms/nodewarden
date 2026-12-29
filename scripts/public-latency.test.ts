@@ -23,7 +23,7 @@ function currentBinding() {
   const d1 = {
     batch: async () => {
       counts.batches++;
-      return [{ results: [] }, { results: [{ schema_version: STORAGE_SCHEMA_VERSION, required_table_count: 4 }] }];
+      return [{ results: [] }, { results: [{ schema_version: STORAGE_SCHEMA_VERSION, required_table_count: 5 }] }];
     },
     prepare: () => {
       const stmt = { bind: () => stmt, first: async () => { counts.reads++; return { id: 'synthetic', key: 'synthetic' }; } };

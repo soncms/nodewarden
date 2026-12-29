@@ -15,6 +15,17 @@ CREATE TABLE IF NOT EXISTS config (
   value TEXT NOT NULL
 );
 
+-- Local deletion work must survive user cascades and never travel in backups.
+CREATE TABLE IF NOT EXISTS pending_blob_deletes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  backend TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  parent_id TEXT NOT NULL CHECK(length(parent_id) > 0 AND instr(parent_id, '/') = 0),
+  file_id TEXT NOT NULL CHECK(length(file_id) > 0 AND instr(file_id, '/') = 0),
+  attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pending_blob_deletes ON pending_blob_deletes(backend, attempts, id);
+
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,

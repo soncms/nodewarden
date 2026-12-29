@@ -2,6 +2,7 @@ import { nextEditRevision } from '../utils/edit-revision';
 import { updateOwnedSend } from '../services/storage-send-repo';
 import { Env, Send, SendAuthType, SendType } from '../types';
 import { StorageService } from '../services/storage';
+import { queueOrphanedUpload } from '../services/account-blob-cleanup';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
 import { generateUUID } from '../utils/uuid';
@@ -105,6 +106,9 @@ async function processSendFileUpload(
     return errorResponse('Attachment storage is not configured', 500);
   }
 
+  if (await queueOrphanedUpload(env, 'send', send.id, fileId)) {
+    return errorResponse('Send reservation no longer exists', 409);
+  }
   const storage = new StorageService(env.DB);
   const revisionDate = await storage.updateRevisionDate(send.userId);
   notifyVaultSyncForRequest(request, env, send.userId, revisionDate);

@@ -1,9 +1,10 @@
+import { waitUntil } from 'cloudflare:workers';
 import { Env, User, Invite } from '../types';
 import { listAdminUserSummaries } from '../services/admin-user-list';
 import { AuthService } from '../services/auth';
 import { StorageService } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
-import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
+import { deleteAccountAndQueueFiles, drainAccountBlobDeletes } from '../services/account-blob-cleanup';
 import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, saveAuditLogSettings, writeAuditEvent } from '../services/audit-events';
 
 function isAdmin(user: User): boolean {
@@ -405,33 +406,21 @@ export async function handleAdminDeleteUser(
     return errorResponse('User not found', 404);
   }
 
-  // Clean up R2 files before DB cascade deletes the metadata rows.
-  // 1. Attachment files (keyed by cipherId/attachmentId)
-  const attachmentMap = await storage.getAttachmentsByUserId(target.id);
-  for (const [cipherId, attachments] of attachmentMap) {
-    for (const att of attachments) {
-      await deleteBlobObject(env, getAttachmentObjectKey(cipherId, att.id));
-    }
+  const { deleted, queued } = await deleteAccountAndQueueFiles(env, target, actorUser);
+  if (!deleted) return errorResponse('Account changed or restore in progress. Refresh and try again.', 409);
+  let pending = false;
+  if (queued > 0) {
+    const cleanup = drainAccountBlobDeletes(env).catch(() => {
+      console.error('Account file cleanup deferred to scheduled retry');
+      return false;
+    });
+    // Keep cleanup and gate release alive even if the administrator disconnects.
+    waitUntil(cleanup);
+    pending = !(await cleanup);
   }
-  // 2. Send files (keyed by sends/sendId/fileId)
-  const sends = await storage.getAllSends(target.id);
-  for (const send of sends) {
-    if (send.type === 1) { // SendType.File
-      try {
-        const parsed = JSON.parse(send.data) as Record<string, unknown>;
-        const fileId = typeof parsed.id === 'string' ? parsed.id : null;
-        if (fileId) {
-          await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId));
-        }
-      } catch { /* non-file send or bad data, skip */ }
-    }
-  }
-
-  await storage.deleteRefreshTokensByUserId(target.id);
-  await storage.deleteUserById(target.id);
   await writeAuditLog(storage, actorUser.id, 'admin.user.delete', 'user', target.id, {
-    targetEmail: target.email,
+    targetEmail: target.email, queued, cleanupPending: pending,
   }, request);
 
-  return new Response(null, { status: 204 });
+  return pending ? jsonResponse({ deleted: true, cleanupPending: true }, 202) : new Response(null, { status: 204 });
 }

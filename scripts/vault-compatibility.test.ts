@@ -42,6 +42,7 @@ async function fixture(ctx: TestContext) {
     CREATE TABLE folders(id TEXT PRIMARY KEY, user_id TEXT, name TEXT,
       created_at TEXT, updated_at TEXT);
     CREATE TABLE devices(user_id TEXT, push_token TEXT);
+    CREATE TABLE pending_blob_deletes(backend TEXT, kind TEXT, parent_id TEXT, file_id TEXT);
   `);
   const db: any = {
     batch: (statements: { run(): Promise<unknown> }[]) => Promise.all(statements.map((statement) => statement.run())),

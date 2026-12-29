@@ -11,7 +11,6 @@ import {
   clearDeviceSessions,
   createFirstUser as createFirstStoredUser,
   createInvitedUser as createStoredInvitedUser,
-  deleteUserById as deleteStoredUserById,
   getAllUsers as listStoredUsers,
   getUser as findStoredUserByEmail,
   getUserById as findStoredUserById,
@@ -169,8 +168,8 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-export const STORAGE_SCHEMA_VERSION = '2026-12-30-expiry-indexes';
-const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays'] as const;
+export const STORAGE_SCHEMA_VERSION = '2026-12-30-pending-blob-deletes';
+const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'pending_blob_deletes'] as const;
 
 // D1-backed storage.
 // Contract:
@@ -336,10 +335,6 @@ export class StorageService {
 
   async createFirstUser(user: User): Promise<boolean> {
     return createFirstStoredUser(this.db, this.safeBind.bind(this), user);
-  }
-
-  async deleteUserById(id: string): Promise<boolean> {
-    return deleteStoredUserById(this.db, id);
   }
 
   async createInvite(invite: Invite): Promise<void> {
