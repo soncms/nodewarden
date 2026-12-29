@@ -16,6 +16,7 @@ interface CachedPushAccessToken {
 }
 
 let cachedPushAccessToken: CachedPushAccessToken | null = null;
+let pushInstallationProvisionPromise: Promise<{ id: string; key: string } | null> | null = null;
 
 async function fetchPushEndpoint(url: string, init: RequestInit, errorMessage: string): Promise<Response | null> {
   const controller = new AbortController();
@@ -52,7 +53,7 @@ async function getPushInstallationCredentials(db: D1Database): Promise<{ id: str
   return normalizedId && normalizedKey ? { id: normalizedId, key: normalizedKey } : null;
 }
 
-export async function ensurePushInstallationCredentials(db: D1Database): Promise<{ id: string; key: string } | null> {
+async function provisionPushInstallationCredentials(db: D1Database): Promise<{ id: string; key: string } | null> {
   const existing = await getPushInstallationCredentials(db);
   if (existing) return existing;
 
@@ -90,6 +91,20 @@ export async function ensurePushInstallationCredentials(db: D1Database): Promise
     saveConfigValue(db, PUSH_INSTALLATION_KEY_KEY, key),
   ]);
   return { id, key };
+}
+
+export async function ensurePushInstallationCredentials(db: D1Database): Promise<{ id: string; key: string } | null> {
+  if (pushInstallationProvisionPromise) return pushInstallationProvisionPromise;
+
+  const attempt = provisionPushInstallationCredentials(db);
+  pushInstallationProvisionPromise = attempt;
+  try {
+    return await attempt;
+  } finally {
+    if (pushInstallationProvisionPromise === attempt) {
+      pushInstallationProvisionPromise = null;
+    }
+  }
 }
 
 async function getPushAccessToken(env: Env): Promise<string | null> {

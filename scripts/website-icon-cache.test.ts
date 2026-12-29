@@ -4,11 +4,26 @@ import { handlePublicRoute } from '../src/router-public';
 import type { Env } from '../src/types';
 
 test('validated website icons are cached by normalized host after rate limiting', async (ctx) => {
-  const cachedResponses = new Map<string, Response>();
+  const cachedResponses = new Map<string, { response: Response; expiresAt: number }>();
   const cache = {
-    match: async (request: Request) => cachedResponses.get(request.url)?.clone(),
+    match: async (request: Request) => {
+      const cached = cachedResponses.get(request.url);
+      if (!cached) return undefined;
+      if (cached.expiresAt <= Date.now()) {
+        cachedResponses.delete(request.url);
+        return undefined;
+      }
+      return cached.response.clone();
+    },
     put: async (request: Request, response: Response) => {
-      cachedResponses.set(request.url, response.clone());
+      const cacheControl = response.headers.get('Cache-Control') || '';
+      if (/\bno-store\b/i.test(cacheControl)) return;
+      const maxAge = /(?:^|,)\s*max-age=(\d+)/i.exec(cacheControl);
+      if (!maxAge) return;
+      cachedResponses.set(request.url, {
+        response: response.clone(),
+        expiresAt: Date.now() + Number(maxAge[1]) * 1000,
+      });
     },
   } as unknown as Cache;
   const originalCaches = Object.getOwnPropertyDescriptor(globalThis, 'caches');
@@ -18,10 +33,10 @@ test('validated website icons are cached by normalized host after rate limiting'
   });
   const originalFetch = globalThis.fetch;
   let upstreamRequests = 0;
-  let upstreamStatus: 200 | 404 = 200;
+  let upstreamStatus: 200 | 404 | 500 = 200;
   globalThis.fetch = async () => {
     upstreamRequests += 1;
-    if (upstreamStatus === 404) return new Response(null, { status: 404 });
+    if (upstreamStatus !== 200) return new Response(null, { status: upstreamStatus });
     return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
       headers: { 'Content-Type': 'image/png' },
     });
@@ -40,7 +55,7 @@ test('validated website icons are cached by normalized host after rate limiting'
     waitUntil: (promise: Promise<unknown>) => scheduledWrites.push(promise),
   } as ExecutionContext;
   let rateLimitChecks = 0;
-  const requestIcon = (path: string) => {
+  const requestIcon = (path: string, context: ExecutionContext | undefined = executionContext) => {
     const request = new Request(`https://vault.example.test${path}`);
     return handlePublicRoute(
       request,
@@ -51,16 +66,25 @@ test('validated website icons are cached by normalized host after rate limiting'
         rateLimitChecks += 1;
         return null;
       },
-      executionContext
+      context
     );
   };
 
+  upstreamStatus = 500;
   const first = await requestIcon('/icons/example.test/icon.png');
   assert.equal(first?.status, 200);
+  assert.equal(first?.headers.get('Cache-Control'), 'no-store');
+  assert.equal(cachedResponses.size, 0);
+
+  upstreamStatus = 200;
+  const recovered = await requestIcon('/icons/EXAMPLE.TEST./icon.png');
+  assert.equal(recovered?.status, 200);
+  assert.equal(recovered?.headers.get('Content-Type'), 'image/png');
+  assert.equal(recovered?.headers.get('Cache-Control'), 'public, max-age=604800, immutable');
   await Promise.all(scheduledWrites);
   const second = await requestIcon('/icons/EXAMPLE.TEST./icon.png');
   assert.equal(second?.status, 200);
-  assert.equal(upstreamRequests, 1);
+  assert.equal(upstreamRequests, 3);
 
   upstreamStatus = 404;
   const missing = await requestIcon('/icons/example.test/icon.png?fallback=404');
@@ -69,10 +93,22 @@ test('validated website icons are cached by normalized host after rate limiting'
   await Promise.all(scheduledWrites);
   const cachedMissing = await requestIcon('/icons/EXAMPLE.TEST./icon.png?fallback=404');
   assert.equal(cachedMissing?.status, 404);
-  assert.equal(upstreamRequests, 3);
+  assert.equal(upstreamRequests, 5);
 
   const defaultFallback = await requestIcon('/icons/example.test/icon.png');
   assert.equal(defaultFallback?.status, 200);
-  assert.equal(upstreamRequests, 3);
-  assert.equal(rateLimitChecks, 5);
+  assert.equal(upstreamRequests, 5);
+
+  upstreamStatus = 200;
+  const withoutContext = await requestIcon('/icons/no-context.example/icon.png', undefined);
+  assert.equal(withoutContext?.status, 200);
+  const synchronousCacheHit = await requestIcon('/icons/no-context.example/icon.png', undefined);
+  assert.equal(synchronousCacheHit?.status, 200);
+  assert.equal(upstreamRequests, 6);
+
+  const invalidHost = await requestIcon('/icons/%2Fprivate/icon.png');
+  assert.equal(invalidHost?.status, 200);
+  assert.equal(invalidHost?.headers.get('Cache-Control'), 'no-store');
+  assert.equal(cachedResponses.size, 3);
+  assert.equal(rateLimitChecks, 9);
 });

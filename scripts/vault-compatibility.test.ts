@@ -240,10 +240,18 @@ for (const [path, method] of [['/api/ciphers', 'DELETE'], ['/api/ciphers/delete-
   });
 }
 
-test('single POST delete alias is permanent; existing root DELETE still moves an active item to trash', async (ctx) => {
+test('soft-delete route moves an item to trash; root DELETE permanently deletes an active item', async (ctx) => {
   const f = await fixture(ctx);
-  assert.equal((await f.route(`/api/ciphers/${id}`, 'DELETE')).status, 200);
+  assert.equal((await f.route(`/api/ciphers/${id}/delete`, 'PUT')).status, 200);
   assert.ok((await f.storage.getCipherForUser(id, owner))?.deletedAt);
+  assert.equal((await f.route(`/api/ciphers/${id}/restore`, 'PUT')).status, 200);
+  assert.equal((await f.storage.getCipherForUser(id, owner))?.deletedAt, null);
+  assert.equal((await f.route(`/api/ciphers/${id}`, 'DELETE')).status, 204);
+  assert.equal(await f.storage.getCipherForUser(id, owner), null);
+});
+
+test('single POST delete alias permanently deletes only the owned cipher', async (ctx) => {
+  const f = await fixture(ctx);
   assert.equal((await f.route(`/api/ciphers/${id}/delete`, 'POST')).status, 204);
   assert.equal(await f.storage.getCipherForUser(id, owner), null);
   assert.equal((await f.route(`/api/ciphers/${otherId}/delete`, 'POST')).status, 404);

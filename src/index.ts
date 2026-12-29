@@ -3,6 +3,7 @@ import { NotificationsHub } from './durable/notifications-hub';
 import { BackupTransferRunner } from './durable/backup-transfer-runner';
 import { handleRequest } from './router';
 import { StorageService } from './services/storage';
+import { ensurePushInstallationCredentials } from './services/push-relay';
 import { applyCors, jsonResponse } from './utils/response';
 import { runScheduledBackupIfDue } from './handlers/backup';
 import {
@@ -14,6 +15,27 @@ import {
 let dbInitialized = false;
 let dbInitError: string | null = null;
 let dbInitPromise: Promise<void> | null = null;
+let pushInstallationInitializationScheduled = false;
+
+const DATABASE_INITIALIZATION_TIMEOUT_MS = 30_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout>;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => reject(new Error('Database initialization timed out')), timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timeout));
+}
+
+function schedulePushInstallationInitialization(env: Env, ctx: ExecutionContext): void {
+  if (pushInstallationInitializationScheduled) return;
+  pushInstallationInitializationScheduled = true;
+  ctx.waitUntil(
+    ensurePushInstallationCredentials(env.DB).catch((error: unknown) => {
+      console.error('Failed to initialize push installation credentials:', error);
+    })
+  );
+}
 
 function normalizeRequestUrl(request: Request): Request {
   const url = new URL(request.url);
@@ -57,9 +79,11 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
   if (dbInitialized) return;
 
   if (!dbInitPromise) {
-    dbInitPromise = (async () => {
+    dbInitError = null;
+    let pendingInitialization: Promise<void>;
+    pendingInitialization = (async () => {
       const storage = new StorageService(env.DB);
-      await storage.initializeDatabase();
+      await withTimeout(storage.initializeDatabase(), DATABASE_INITIALIZATION_TIMEOUT_MS);
       dbInitialized = true;
       dbInitError = null;
     })()
@@ -68,8 +92,11 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
         dbInitError = error instanceof Error ? error.message : 'Unknown database initialization error';
       })
       .finally(() => {
-        dbInitPromise = null;
+        if (dbInitPromise === pendingInitialization) {
+          dbInitPromise = null;
+        }
       });
+    dbInitPromise = pendingInitialization;
   }
 
   await dbInitPromise;
@@ -107,6 +134,7 @@ export default {
       return applyCors(normalizedRequest, resp, env);
     }
 
+    schedulePushInstallationInitialization(env, ctx);
     const resp = await handleRequest(normalizedRequest, env, ctx);
     return applyCors(normalizedRequest, resp, env);
   },
@@ -118,6 +146,7 @@ export default {
       console.error('Skipping scheduled backup because DB init failed:', dbInitError);
       return;
     }
+    schedulePushInstallationInitialization(env, ctx);
     ctx.waitUntil(runScheduledBackupIfDue(env).catch((error) => {
       console.error('Scheduled backup failed:', error);
     }));

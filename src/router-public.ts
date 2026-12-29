@@ -77,21 +77,21 @@ function getDefaultWebsiteIconSvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="Globe icon"><circle cx="48" cy="48" r="34" fill="none" stroke="#8ea9c7" stroke-width="6"/><path d="M14 48h68M48 14c10 10 16 21.5 16 34s-6 24-16 34c-10-10-16-21.5-16-34s6-24 16-34zm-24 10c8 5 17 8 24 8s16-3 24-8m-48 48c8-5 17-8 24-8s16 3 24 8" fill="none" stroke="#8ea9c7" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
-function handleNwFavicon(): Response {
+function handleNwFavicon(cacheControl: string = `public, max-age=${LIMITS.cache.iconTtlSeconds}, immutable`): Response {
   return new Response(getDefaultWebsiteIconSvg(), {
     status: 200,
     headers: {
       'Content-Type': 'image/svg+xml; charset=utf-8',
-      'Cache-Control': `public, max-age=${LIMITS.cache.iconTtlSeconds}, immutable`,
+      'Cache-Control': cacheControl,
     },
   });
 }
 
-function handleMissingWebsiteIcon(): Response {
+function handleMissingWebsiteIcon(cacheControl: string = 'public, max-age=300'): Response {
   return new Response(null, {
     status: 404,
     headers: {
-      'Cache-Control': 'public, max-age=300',
+      'Cache-Control': cacheControl,
     },
   });
 }
@@ -216,6 +216,24 @@ function websiteIconCacheKey(request: Request, host: string, fallbackMode: 'defa
   return new Request(url.toString());
 }
 
+interface WebsiteIconLookup {
+  response: Response;
+  cacheable: boolean;
+}
+
+function websiteIconFallback(fallbackMode: 'default' | 'not-found', transientFailure: boolean): WebsiteIconLookup {
+  if (fallbackMode === 'not-found') {
+    return {
+      response: handleMissingWebsiteIcon(transientFailure ? 'no-store' : undefined),
+      cacheable: !transientFailure,
+    };
+  }
+  return {
+    response: handleNwFavicon(transientFailure ? 'no-store' : 'public, max-age=300'),
+    cacheable: !transientFailure,
+  };
+}
+
 async function readCachedWebsiteIcon(cacheKey: Request): Promise<Response | null> {
   try {
     return (await caches.default.match(cacheKey)) || null;
@@ -240,13 +258,13 @@ async function cacheWebsiteIcon(cacheKey: Request, response: Response, ctx?: Exe
   }
 }
 
-async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default' | 'not-found' = 'default'): Promise<Response> {
+async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default' | 'not-found' = 'default'): Promise<WebsiteIconLookup> {
   if (!isWebsiteIconProxyEnabled(env)) {
-    return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
+    return websiteIconFallback(fallbackMode, false);
   }
 
   const normalizedHost = normalizeIconHost(host);
-  if (!normalizedHost) return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
+  if (!normalizedHost) return websiteIconFallback(fallbackMode, true);
 
   const encodedHost = encodeURIComponent(normalizedHost);
   const requestHeaders = { 'User-Agent': 'NodeWarden/1.0' };
@@ -265,19 +283,32 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
     },
   ];
 
+  let transientFailure = false;
   for (const source of upstreamSources) {
     try {
       const resp = await fetchIconSource(source);
 
-      if (!resp.ok) continue;
+      if (!resp.ok) {
+        if (resp.status !== 404) transientFailure = true;
+        continue;
+      }
       const contentType = String(resp.headers.get('Content-Type') || '').toLowerCase();
-      if (!isSafeWebsiteIconContentType(contentType)) continue;
+      if (!isSafeWebsiteIconContentType(contentType)) {
+        transientFailure = true;
+        continue;
+      }
 
       const contentLength = getPositiveContentLength(resp.headers);
-      if (contentLength !== null && contentLength > ICON_MAX_BUFFER_BYTES) continue;
+      if (contentLength !== null && contentLength > ICON_MAX_BUFFER_BYTES) {
+        transientFailure = true;
+        continue;
+      }
 
       const bytes = await readIconBytes(resp, ICON_MAX_BUFFER_BYTES);
-      if (!bytes) continue;
+      if (!bytes) {
+        transientFailure = true;
+        continue;
+      }
       if (
         source.rejectImage &&
         bytes.byteLength === source.rejectImage.byteLength &&
@@ -286,13 +317,13 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
         continue;
       }
 
-      return iconResponse(bytes, resp.headers.get('Content-Type'));
+      return { response: iconResponse(bytes, resp.headers.get('Content-Type')), cacheable: true };
     } catch {
-      continue;
+      transientFailure = true;
     }
   }
 
-  return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
+  return websiteIconFallback(fallbackMode, transientFailure);
 }
 
 export async function buildWebBootstrapResponse(env: Env): Promise<WebBootstrapResponse> {
@@ -365,15 +396,15 @@ export async function handlePublicRoute(
     if (blocked) return blocked;
     const fallbackMode = new URL(request.url).searchParams.get('fallback') === '404' ? 'not-found' : 'default';
     const host = normalizeIconHost(iconMatch[1]);
-    if (!host) return handleWebsiteIcon(env, iconMatch[1], fallbackMode);
+    if (!host) return (await handleWebsiteIcon(env, iconMatch[1], fallbackMode)).response;
     const cacheKey = websiteIconCacheKey(request, host, fallbackMode);
     const cached = await readCachedWebsiteIcon(cacheKey);
     if (cached) return cached;
-    const response = await handleWebsiteIcon(env, host, fallbackMode);
-    if (response.status === 200 || response.status === 404) {
-      await cacheWebsiteIcon(cacheKey, response, ctx);
+    const result = await handleWebsiteIcon(env, host, fallbackMode);
+    if (result.cacheable) {
+      await cacheWebsiteIcon(cacheKey, result.response, ctx);
     }
-    return response;
+    return result.response;
   }
 
   const publicAttachmentMatch = path.match(/^\/api\/attachments\/([a-f0-9-]+)\/([a-f0-9-]+)$/i);

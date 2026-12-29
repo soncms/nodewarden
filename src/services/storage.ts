@@ -1,6 +1,5 @@
 import { User, Cipher, Folder, Attachment, Device, Invite, AuditLog, Send, TrustedDeviceTokenSummary, RefreshTokenRecord, CustomEquivalentDomain, AccountPasskeyChallenge, AccountPasskeyChallengeScope, AccountPasskeyCredential, AuthRequestRecord } from '../types';
 import { LIMITS } from '../config/limits';
-import { ensurePushInstallationCredentials } from './push-relay';
 import { ensureStorageSchema } from './storage-schema';
 import {
   getConfigValue as getStoredConfigValue,
@@ -202,16 +201,6 @@ export class StorageService {
     return stmt.bind(...values.map(v => v === undefined ? null : v));
   }
 
-  private async hasRequiredSchemaTables(): Promise<boolean> {
-    const placeholders = REQUIRED_SCHEMA_TABLES.map(() => '?').join(', ');
-    const result = await this.db
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
-      .bind(...REQUIRED_SCHEMA_TABLES)
-      .all<{ name: string }>();
-    const found = new Set((result.results || []).map((row) => row.name));
-    return REQUIRED_SCHEMA_TABLES.every((table) => found.has(table));
-  }
-
   private sqlChunkSize(fixedBindCount: number, bindCountPerItem = 1): number {
     const safeFixedBindCount = Math.max(0, Math.floor(fixedBindCount));
     const safeBindCountPerItem = Math.max(1, Math.floor(bindCountPerItem));
@@ -258,16 +247,26 @@ export class StorageService {
   async initializeDatabase(): Promise<void> {
     if (StorageService.schemaVerified) return;
 
-    await this.db.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
-    const schemaVersion = await getStoredConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY);
-    const schemaMissingRequiredTables = schemaVersion === STORAGE_SCHEMA_VERSION
-      ? !(await this.hasRequiredSchemaTables())
-      : true;
-    if (schemaVersion !== STORAGE_SCHEMA_VERSION || schemaMissingRequiredTables) {
+    const tablePlaceholders = REQUIRED_SCHEMA_TABLES.map(() => '?').join(', ');
+    const initializationResults = await this.db.batch([
+      this.db.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
+      this.db.prepare(
+        'SELECT ' +
+          '(SELECT value FROM config WHERE key = ?) AS schema_version, ' +
+          `(SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (${tablePlaceholders})) AS required_table_count`
+      ).bind(STORAGE_SCHEMA_VERSION_KEY, ...REQUIRED_SCHEMA_TABLES),
+    ]);
+    const schemaProbe = initializationResults[1]?.results?.[0] as
+      | { schema_version?: string | null; required_table_count?: number }
+      | undefined;
+    const schemaIsCurrent =
+      schemaProbe?.schema_version === STORAGE_SCHEMA_VERSION &&
+      Number(schemaProbe.required_table_count) === REQUIRED_SCHEMA_TABLES.length;
+
+    if (!schemaIsCurrent) {
       await ensureStorageSchema(this.db);
       await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
     }
-    await ensurePushInstallationCredentials(this.db);
 
     StorageService.schemaVerified = true;
   }

@@ -1177,37 +1177,6 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
   );
 }
 
-// DELETE /api/ciphers/:id (compat mode)
-// Bitwarden clients may call DELETE on a trashed item to purge it permanently.
-// For compatibility:
-// - If item is active -> soft delete.
-// - If item is already soft-deleted -> hard delete.
-export async function handleDeleteCipherCompat(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
-  const cipher = await storage.getCipherForUser(id, userId);
-
-  if (!cipher || cipher.userId !== userId) {
-    return errorResponse('Cipher not found', 404);
-  }
-
-  if (cipher.deletedAt) {
-    await deleteAllAttachmentsForCipher(env, id);
-    await storage.deleteCipher(id, userId);
-    const revisionDate = await storage.updateRevisionDate(userId);
-    notifyVaultSyncForRequest(request, env, userId, revisionDate);
-    notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
-    await writeCipherAudit(storage, request, userId, 'cipher.delete.permanent', {
-      id,
-      type: cipher.type,
-      folderId: cipher.folderId ?? null,
-      compat: true,
-    });
-    return new Response(null, { status: 204 });
-  }
-
-  return handleDeleteCipher(request, env, userId, id);
-}
-
 // DELETE /api/ciphers/:id (permanent)
 export async function handlePermanentDeleteCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB);
