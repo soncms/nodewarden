@@ -34,8 +34,10 @@ test('validated website icons are cached by normalized host after rate limiting'
   const originalFetch = globalThis.fetch;
   let upstreamRequests = 0;
   let upstreamStatus: 200 | 404 | 500 = 200;
-  globalThis.fetch = async () => {
+  const upstreamCacheOptions: Array<RequestInit['cf']> = [];
+  globalThis.fetch = async (_input, init) => {
     upstreamRequests += 1;
+    upstreamCacheOptions.push((init as RequestInit | undefined)?.cf);
     if (upstreamStatus !== 200) return new Response(null, { status: upstreamStatus });
     return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
       headers: { 'Content-Type': 'image/png' },
@@ -111,4 +113,13 @@ test('validated website icons are cached by normalized host after rate limiting'
   assert.equal(invalidHost?.headers.get('Cache-Control'), 'no-store');
   assert.equal(cachedResponses.size, 3);
   assert.equal(rateLimitChecks, 9);
+  assert.deepEqual(upstreamCacheOptions, Array.from({ length: 6 }, () => ({
+    cacheEverything: true,
+    cacheTtlByStatus: {
+      '200-299': 604800,
+      '300-403': -1,
+      '404': 300,
+      '405-599': -1,
+    },
+  })));
 });

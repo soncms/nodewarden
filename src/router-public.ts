@@ -87,7 +87,7 @@ function handleNwFavicon(cacheControl: string = `public, max-age=${LIMITS.cache.
   });
 }
 
-function handleMissingWebsiteIcon(cacheControl: string = 'public, max-age=300'): Response {
+function handleMissingWebsiteIcon(cacheControl: string = `public, max-age=${MISSING_ICON_TTL_SECONDS}`): Response {
   return new Response(null, {
     status: 404,
     headers: {
@@ -114,6 +114,7 @@ function normalizeIconHost(rawHost: string): string | null {
 
 const ICON_UPSTREAM_TIMEOUT_MS = 2500;
 const ICON_MAX_BUFFER_BYTES = 256 * 1024;
+const MISSING_ICON_TTL_SECONDS = 300;
 const BITWARDEN_DEFAULT_GLOBE_ICON_BYTES = 500;
 const BITWARDEN_DEFAULT_GLOBE_ICON_SHA256 = 'aaa64871332ad5b7d28fe8874efb19c2d9cc2f1e6de75d52b080b438225a0783';
 
@@ -136,9 +137,14 @@ async function fetchIconSource(source: { url: string; headers?: HeadersInit }): 
       signal: controller.signal,
       cf: {
         cacheEverything: true,
-        cacheTtl: LIMITS.cache.iconTtlSeconds,
+        cacheTtlByStatus: {
+          '200-299': LIMITS.cache.iconTtlSeconds,
+          '300-403': -1,
+          '404': MISSING_ICON_TTL_SECONDS,
+          '405-599': -1,
+        },
       },
-    } as RequestInit & { cf: { cacheEverything: boolean; cacheTtl: number } });
+    });
   } finally {
     clearTimeout(timeout);
   }
@@ -229,7 +235,7 @@ function websiteIconFallback(fallbackMode: 'default' | 'not-found', transientFai
     };
   }
   return {
-    response: handleNwFavicon(transientFailure ? 'no-store' : 'public, max-age=300'),
+    response: handleNwFavicon(transientFailure ? 'no-store' : `public, max-age=${MISSING_ICON_TTL_SECONDS}`),
     cacheable: !transientFailure,
   };
 }
