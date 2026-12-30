@@ -78,6 +78,17 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
     setRevealedPasswordIds(allPasswordsVisible ? new Set() : new Set(revealable.map((item) => item.cipherId)));
   };
 
+  const pendingDeletes = useRef(new Set<string>());
+  async function trash(cipher: Cipher) {
+    if (!isEligibleCipher(cipher) || pendingDeletes.current.has(cipher.id)) return;
+    pendingDeletes.current.add(cipher.id);
+    try {
+      await props.onDelete(cipher);
+    } finally {
+      pendingDeletes.current.delete(cipher.id);
+    }
+  }
+
   const scan = () => {
     setRevealedPasswordIds(new Set());
     syncPasswordSecurity(props.account, props.ciphers, true, props.vaultKey);
@@ -167,14 +178,17 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
                     {site && <a href={site.href} className="btn btn-secondary small" target="_blank" rel="noopener noreferrer" title={site.hostname}>
                       <ExternalLink size={14} className="btn-icon" />{t('txt_website')}
                     </a>}
-                    <Link href={`/vault?cipher=${encodeURIComponent(item.cipherId)}`} className="btn btn-secondary small password-security-open">
+                    <Link href={`/vault?cipher=${encodeURIComponent(item.cipherId)}`} className="btn btn-secondary small">
                       <ExternalLink size={14} className="btn-icon" />{t('txt_password_security_jump')}
                     </Link>
-                    <button type="button" className="btn btn-primary small" disabled={props.loading || cipher.unresolved} onClick={() => setAction({ cipher, kind: 'edit' })}>
+                    <button type="button" className="btn btn-secondary small" disabled={props.loading || cipher.unresolved} onClick={() => setAction({ cipher, kind: 'edit' })}>
                       <Pencil size={14} className="btn-icon" />{t('txt_change_password')}
                     </button>
-                    <button type="button" className="btn btn-secondary small password-security-delete" disabled={props.loading}
-                      onClick={() => setAction({ cipher, kind: 'delete' })}>
+                    <button type="button" className="btn btn-secondary small" disabled={props.loading}
+                      onClick={() => {
+                        if (cipher.reprompt) setAction({ cipher, kind: 'delete' });
+                        else void trash(cipher).catch(() => { /* The vault action reports the failure. */ });
+                      }}>
                       <Trash2 size={14} className="btn-icon" />{t('txt_delete')}
                     </button>
                   </div>
@@ -185,7 +199,7 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
         </section>
       )}
       {action && <PasswordActionDialog cipher={action.cipher} deleting={action.kind === 'delete'}
-        current={ciphersById.get(action.cipher.id)} email={props.email} onDelete={props.onDelete}
+        current={ciphersById.get(action.cipher.id)} email={props.email} onDelete={trash}
         onVerify={props.onVerify} onUpdate={props.onUpdate} close={() => setAction(null)} />}
     </section>
   );
@@ -203,8 +217,10 @@ function PasswordActionDialog({ cipher, current, email, onUpdate, onVerify, onDe
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const latest = useRef(current);
+  latest.current = current;
   const site = website(cipher);
-  const canSubmit = !busy && (locked ? !!value : deleting || (!!value.trim() && value !== cipher.login?.decPassword));
+  const canSubmit = !busy && (locked ? !!value : !!value.trim() && value !== cipher.login?.decPassword);
   useEffect(() => {
     const node = dialog.current!;
     node.showModal();
@@ -223,10 +239,17 @@ function PasswordActionDialog({ cipher, current, email, onUpdate, onVerify, onDe
       if (locked) {
         await onVerify(email, value);
         setValue('');
-        setLocked(false);
-      } else if (deleting) {
-        await onDelete(current);
-        close();
+        if (deleting) {
+          const item = latest.current;
+          if (!dialog.current?.open || !item || !isEligibleCipher(item) || item.revisionDate !== cipher.revisionDate || item.reprompt !== cipher.reprompt) {
+            setError(t('txt_item_changed_elsewhere'));
+            return;
+          }
+          await onDelete(item);
+          close();
+        } else {
+          setLocked(false);
+        }
       } else {
         await onUpdate(cipher, { ...draftFromCipher(cipher), loginPassword: value });
         close();
@@ -241,20 +264,20 @@ function PasswordActionDialog({ cipher, current, email, onUpdate, onVerify, onDe
   return <dialog ref={dialog} className="password-security-editor" aria-labelledby="security-editor-title"
     onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <form onSubmit={event => { event.preventDefault(); void submit(); }}>
-      <h3 id="security-editor-title">{locked ? t('txt_unlock_item') : deleting ? t('txt_delete_item') : t('txt_change_password')}</h3>
+      <h3 id="security-editor-title">{deleting ? t('txt_delete_item') : locked ? t('txt_unlock_item') : t('txt_change_password')}</h3>
       <strong>{cipher.decName || t('txt_no_name')}</strong>
       {!locked && <>
         {cipher.login?.decUsername && <span>{cipher.login.decUsername}</span>}
-        <p>{t(deleting ? 'txt_password_security_trash' : 'txt_password_security_save_hint')}</p>
-        {!deleting && site && <a href={site.href} target="_blank" rel="noopener noreferrer"><ExternalLink size={14} /> {site.hostname}</a>}
+        <p>{t('txt_password_security_save_hint')}</p>
+        {site && <a href={site.href} target="_blank" rel="noopener noreferrer"><ExternalLink size={14} /> {site.hostname}</a>}
       </>}
-      {(locked || !deleting) && <label className="field">
+      <label className="field">
         <span>{locked ? t('txt_master_password') : t('txt_new_password')}</span>
         <input className="input" key={locked ? 'verify' : 'edit'} type={!locked && visible ? 'text' : 'password'}
           autoComplete={locked ? 'current-password' : 'new-password'} autoFocus required disabled={busy}
           value={value} onInput={event => setValue(event.currentTarget.value)} />
-      </label>}
-      {!locked && !deleting && <div className="actions">
+      </label>
+      {!locked && <div className="actions">
         <button type="button" className="btn btn-secondary small" disabled={busy}
           onClick={() => setValue(generatePassword({ ...defaultGeneratorSettings.password, length: 20, special: true }))}>
           <RefreshCw size={14} /> {t('txt_password_generator')}
@@ -268,9 +291,9 @@ function PasswordActionDialog({ cipher, current, email, onUpdate, onVerify, onDe
       </div>}
       {error && <div role="alert" className="password-security-notice warning">{error}</div>}
       <div className="actions">
-        <button type="button" className="btn btn-secondary" autoFocus={deleting && !locked} disabled={busy} onClick={close}>{t('txt_cancel')}</button>
-        <button type="submit" className={deleting && !locked ? 'btn btn-danger' : 'btn btn-primary'} disabled={!canSubmit}>
-          {locked ? t('txt_unlock') : deleting ? t('txt_delete') : busy ? t('txt_saving') : t('txt_save')}
+        <button type="button" className="btn btn-secondary" disabled={busy} onClick={close}>{t('txt_cancel')}</button>
+        <button type="submit" className="btn btn-secondary" disabled={!canSubmit}>
+          {deleting ? t('txt_delete') : locked ? t('txt_unlock') : busy ? t('txt_saving') : t('txt_save')}
         </button>
       </div>
     </form>
