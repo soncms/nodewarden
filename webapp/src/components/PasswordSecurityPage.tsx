@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { AlertTriangle, CheckCircle2, Copy, ExternalLink, Eye, EyeOff, Pencil, RefreshCw, ScanSearch, ShieldAlert, ShieldCheck, Unplug } from 'lucide-preact';
+import { AlertTriangle, CheckCircle2, Copy, ExternalLink, Eye, EyeOff, Pencil, RefreshCw, ScanSearch, ShieldAlert, ShieldCheck, Trash2, Unplug } from 'lucide-preact';
 import { Link } from 'wouter';
 import { copyToClipboard, draftFromCipher, maskSecret } from '@/components/vault/vault-page-helpers';
 import { getPasswordSecurityState, setSecurityFilter, subscribePasswordSecurityState, syncPasswordSecurity } from '@/lib/password-security-cache';
@@ -11,6 +11,8 @@ import type { Cipher, VaultDraft } from '@/lib/types';
 interface PasswordSecurityPageProps {
   account: string;
   email: string;
+  vaultKey?: string;
+  onDelete: (cipher: Cipher) => Promise<void>;
   ciphers: Cipher[];
   loading: boolean;
   onUpdate: (cipher: Cipher, draft: VaultDraft) => Promise<void>;
@@ -34,7 +36,7 @@ function formatCheckedAt(value: number): string {
 
 export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
   const [securityState, setSecurityState] = useState(() => getPasswordSecurityState(props.account));
-  const [editing, setEditing] = useState<Cipher | null>(null);
+  const [action, setAction] = useState<{ cipher: Cipher; kind: 'edit' | 'delete' } | null>(null);
   const [revealedPasswordIds, setRevealedPasswordIds] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     const refresh = () => setSecurityState(getPasswordSecurityState(props.account));
@@ -44,8 +46,8 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
   }, [props.account]);
   useEffect(() => {
     setRevealedPasswordIds(new Set());
-    if (!props.loading && !editing) syncPasswordSecurity(props.account, props.ciphers);
-  }, [props.account, props.ciphers, props.loading, editing]);
+    if (!props.loading && !action) syncPasswordSecurity(props.account, props.ciphers, false, props.vaultKey);
+  }, [props.account, props.ciphers, props.loading, action, props.vaultKey]);
 
   const { report, scannedAt, scanning, total, scanError, filter } = securityState;
   const eligibleCount = useMemo(() => props.ciphers.filter(isEligibleCipher).length, [props.ciphers]);
@@ -78,7 +80,7 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
 
   const scan = () => {
     setRevealedPasswordIds(new Set());
-    syncPasswordSecurity(props.account, props.ciphers, true);
+    syncPasswordSecurity(props.account, props.ciphers, true, props.vaultKey);
   };
 
   return (
@@ -88,6 +90,7 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
         <div>
           <h2>{t('txt_password_security')}</h2>
           <p>{t('txt_password_security_privacy')}</p>
+          <p className="password-security-checked-at">{t('txt_password_security_manual')}</p>
           {scannedAt && <p className="password-security-checked-at">{t('txt_password_security_last_checked', { value: formatCheckedAt(scannedAt) })}</p>}
         </div>
         <div className="password-security-intro-actions">
@@ -106,7 +109,7 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
         <div className="password-security-empty card">
           <ShieldCheck size={26} aria-hidden="true" />
           <strong>{eligibleCount ? t('txt_password_security_ready') : t('txt_password_security_no_login')}</strong>
-          <span>{eligibleCount ? t('txt_password_security_manual') : t('txt_password_security_no_login_help')}</span>
+          {!eligibleCount && <span>{t('txt_password_security_no_login_help')}</span>}
         </div>
       )}
 
@@ -167,8 +170,12 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
                     <Link href={`/vault?cipher=${encodeURIComponent(item.cipherId)}`} className="btn btn-secondary small password-security-open">
                       <ExternalLink size={14} className="btn-icon" />{t('txt_password_security_jump')}
                     </Link>
-                    <button type="button" className="btn btn-primary small" disabled={props.loading || cipher.unresolved} onClick={() => setEditing(cipher)}>
+                    <button type="button" className="btn btn-primary small" disabled={props.loading || cipher.unresolved} onClick={() => setAction({ cipher, kind: 'edit' })}>
                       <Pencil size={14} className="btn-icon" />{t('txt_change_password')}
+                    </button>
+                    <button type="button" className="btn btn-secondary small password-security-delete" disabled={props.loading}
+                      onClick={() => setAction({ cipher, kind: 'delete' })}>
+                      <Trash2 size={14} className="btn-icon" />{t('txt_delete')}
                     </button>
                   </div>
                 </article>;
@@ -177,13 +184,15 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
           )}
         </section>
       )}
-      {editing && <PasswordEditor cipher={editing} current={ciphersById.get(editing.id)} email={props.email}
-        onVerify={props.onVerify} onUpdate={props.onUpdate} close={() => setEditing(null)} />}
+      {action && <PasswordActionDialog cipher={action.cipher} deleting={action.kind === 'delete'}
+        current={ciphersById.get(action.cipher.id)} email={props.email} onDelete={props.onDelete}
+        onVerify={props.onVerify} onUpdate={props.onUpdate} close={() => setAction(null)} />}
     </section>
   );
 }
 
-function PasswordEditor({ cipher, current, email, onUpdate, onVerify, close }: Pick<PasswordSecurityPageProps, 'email' | 'onUpdate' | 'onVerify'> & {
+function PasswordActionDialog({ cipher, current, email, onUpdate, onVerify, onDelete, deleting, close }: Pick<PasswordSecurityPageProps, 'email' | 'onUpdate' | 'onVerify' | 'onDelete'> & {
+  deleting: boolean;
   cipher: Cipher;
   current?: Cipher;
   close: () => void;
@@ -195,7 +204,7 @@ function PasswordEditor({ cipher, current, email, onUpdate, onVerify, close }: P
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const site = website(cipher);
-  const canSubmit = !busy && !!value && (locked || (!!value.trim() && value !== cipher.login?.decPassword));
+  const canSubmit = !busy && (locked ? !!value : deleting || (!!value.trim() && value !== cipher.login?.decPassword));
   useEffect(() => {
     const node = dialog.current!;
     node.showModal();
@@ -215,12 +224,15 @@ function PasswordEditor({ cipher, current, email, onUpdate, onVerify, close }: P
         await onVerify(email, value);
         setValue('');
         setLocked(false);
+      } else if (deleting) {
+        await onDelete(current);
+        close();
       } else {
         await onUpdate(cipher, { ...draftFromCipher(cipher), loginPassword: value });
         close();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t(locked ? 'txt_unlock_failed' : 'txt_update_item_failed'));
+      setError(err instanceof Error ? err.message : t(locked ? 'txt_unlock_failed' : deleting ? 'txt_delete_item_failed' : 'txt_update_item_failed'));
     } finally {
       setBusy(false);
     }
@@ -229,20 +241,20 @@ function PasswordEditor({ cipher, current, email, onUpdate, onVerify, close }: P
   return <dialog ref={dialog} className="password-security-editor" aria-labelledby="security-editor-title"
     onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <form onSubmit={event => { event.preventDefault(); void submit(); }}>
-      <h3 id="security-editor-title">{locked ? t('txt_unlock_item') : t('txt_change_password')}</h3>
+      <h3 id="security-editor-title">{locked ? t('txt_unlock_item') : deleting ? t('txt_delete_item') : t('txt_change_password')}</h3>
       <strong>{cipher.decName || t('txt_no_name')}</strong>
       {!locked && <>
         {cipher.login?.decUsername && <span>{cipher.login.decUsername}</span>}
-        <p>{t('txt_password_security_save_hint')}</p>
-        {site && <a href={site.href} target="_blank" rel="noopener noreferrer"><ExternalLink size={14} /> {site.hostname}</a>}
+        <p>{t(deleting ? 'txt_password_security_trash' : 'txt_password_security_save_hint')}</p>
+        {!deleting && site && <a href={site.href} target="_blank" rel="noopener noreferrer"><ExternalLink size={14} /> {site.hostname}</a>}
       </>}
-      <label className="field">
+      {(locked || !deleting) && <label className="field">
         <span>{locked ? t('txt_master_password') : t('txt_new_password')}</span>
         <input className="input" key={locked ? 'verify' : 'edit'} type={!locked && visible ? 'text' : 'password'}
           autoComplete={locked ? 'current-password' : 'new-password'} autoFocus required disabled={busy}
           value={value} onInput={event => setValue(event.currentTarget.value)} />
-      </label>
-      {!locked && <div className="actions">
+      </label>}
+      {!locked && !deleting && <div className="actions">
         <button type="button" className="btn btn-secondary small" disabled={busy}
           onClick={() => setValue(generatePassword({ ...defaultGeneratorSettings.password, length: 20, special: true }))}>
           <RefreshCw size={14} /> {t('txt_password_generator')}
@@ -256,9 +268,9 @@ function PasswordEditor({ cipher, current, email, onUpdate, onVerify, close }: P
       </div>}
       {error && <div role="alert" className="password-security-notice warning">{error}</div>}
       <div className="actions">
-        <button type="button" className="btn btn-secondary" disabled={busy} onClick={close}>{t('txt_cancel')}</button>
-        <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
-          {locked ? t('txt_unlock') : busy ? t('txt_saving') : t('txt_save')}
+        <button type="button" className="btn btn-secondary" autoFocus={deleting && !locked} disabled={busy} onClick={close}>{t('txt_cancel')}</button>
+        <button type="submit" className={deleting && !locked ? 'btn btn-danger' : 'btn btn-primary'} disabled={!canSubmit}>
+          {locked ? t('txt_unlock') : deleting ? t('txt_delete') : busy ? t('txt_saving') : t('txt_save')}
         </button>
       </div>
     </form>

@@ -226,6 +226,8 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
               email={props.profile?.email || props.session?.email || ''}
               ciphers={props.decryptedCiphers}
               loading={props.ciphersLoading}
+              vaultKey={props.session?.symEncKey}
+              onDelete={props.onDeleteVaultItem}
               onUpdate={props.onUpdateVaultItem}
               onVerify={props.onVerifyMasterPassword}
             />

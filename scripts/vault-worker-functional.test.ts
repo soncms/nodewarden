@@ -8,7 +8,7 @@ import { createCipheriv, createHmac } from 'node:crypto';
 import { decryptSendsInWorker } from '../webapp/src/lib/vault-worker';
 import { decryptBw, decryptBwFileData } from '../webapp/src/lib/crypto';
 import { inspectVaultPasswordSecurity, sha1Password } from '../webapp/src/lib/password-security';
-import { clearPasswordSecurityCache, getPasswordSecurityState, setSecurityFilter, subscribePasswordSecurityState, syncPasswordSecurity } from '../webapp/src/lib/password-security-cache';
+import { clearPasswordSecurityCache, forgetPasswordSecurity, getPasswordSecurityState, setSecurityFilter, subscribePasswordSecurityState, syncPasswordSecurity, watchDailyPasswordSecurity } from '../webapp/src/lib/password-security-cache';
 import { defaultGeneratorSettings, generatePassword } from '../webapp/src/lib/password-generator';
 import { generateSshKey } from '../webapp/src/lib/ssh-key-generator';
 import { computeSshFingerprint } from '../webapp/src/lib/ssh';
@@ -93,6 +93,54 @@ function waitForHealthReport() {
 }
 
 const login = (id: string, decPassword: string): Cipher => ({ id, type: 1, login: { decPassword } });
+
+test('daily checks survive unlock, reconcile trash and restore, roll over at midnight and allow manual refresh', { timeout: 5000 }, async t => {
+  const store = new Map<string, string>();
+  let tick!: () => void;
+  const win = Object.assign(new EventTarget(), { setInterval(fn: () => void) { tick = fn; return 1; }, clearInterval() {} });
+  const storage = { getItem: (k: string) => store.get(k), setItem: (k: string, v: string) => store.set(k, v), removeItem: (k: string) => store.delete(k) };
+  for (const [key, value] of Object.entries({ localStorage: storage, window: win, document: new EventTarget() })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => { if (old) Object.defineProperty(globalThis, key, old); else Reflect.deleteProperty(globalThis, key); });
+  }
+  t.after(clearPasswordSecurityCache);
+  let now = new Date(2026, 11, 30, 23, 59).getTime();
+  t.mock.method(Date, 'now', () => now);
+  const requests = t.mock.method(globalThis, 'fetch', async () => new Response(''));
+  const key = Buffer.alloc(32, 7).toString('base64');
+  const items = [login('a', 'fixture-password!'), login('b', 'fixture-password!')];
+  const refresh = async (rows: Cipher[], manual = false) => {
+    syncPasswordSecurity('account', rows, manual, key);
+    await waitForHealthReport();
+  };
+  await refresh(items);
+  assert.equal(requests.mock.callCount(), 1);
+  assert.equal(getPasswordSecurityState('account').report?.reusedCount, 2);
+  const saved = [...store.values()][0];
+  assert.match(saved, /^2\./);
+  assert.ok(!saved.includes('fixture-password!') && !saved.includes(await sha1Password('fixture-password!')));
+  clearPasswordSecurityCache();
+  const stop = watchDailyPasswordSecurity('account', key, items);
+  await waitForHealthReport();
+  assert.equal(requests.mock.callCount(), 1);
+  await refresh([items[0], { ...items[1], deletedDate: new Date().toISOString() }]);
+  assert.equal(getPasswordSecurityState('account').report?.reusedCount, 0);
+  await refresh(items);
+  assert.equal(getPasswordSecurityState('account').report?.reusedCount, 2);
+  tick();
+  assert.equal(requests.mock.callCount(), 1);
+  now += 60_000;
+  tick();
+  await waitForHealthReport();
+  assert.equal(requests.mock.callCount(), 2);
+  await refresh(items, true);
+  assert.equal(requests.mock.callCount(), 3);
+  stop();
+  forgetPasswordSecurity('account');
+  assert.equal(store.size, 0);
+  assert.equal(getPasswordSecurityState('account').report, null);
+});
 
 test('health report survives navigation and only requests new passwords, including reuse changes', { timeout: 3000 }, async t => {
   t.after(clearPasswordSecurityCache);

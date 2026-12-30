@@ -68,7 +68,7 @@ import { t } from '@/lib/i18n';
 import { APP_NOTIFY_EVENT, type AppNotifyDetail } from '@/lib/app-notify';
 import { dispatchBackupProgress, type BackupProgressDetail } from '@/lib/backup-restore-progress';
 import { clearOfflineUnlockRecord } from '@/lib/offline-auth';
-import { clearPasswordSecurityCache } from '@/lib/password-security-cache';
+import { clearPasswordSecurityCache, forgetPasswordSecurity, watchDailyPasswordSecurity } from '@/lib/password-security-cache';
 import { decryptSends, decryptVaultCore } from '@/lib/vault-decrypt';
 import { decryptSendsInWorker, decryptVaultCoreInWorker } from '@/lib/vault-worker';
 import {
@@ -421,6 +421,7 @@ export default function App() {
     if (!previous || !next || previous.email !== next.email ||
       previous.symEncKey !== next.symEncKey || previous.symMacKey !== next.symMacKey) {
       sessionEpochRef.current++;
+      clearPasswordSecurityCache();
     }
     sessionRef.current = next;
     setSessionState(next);
@@ -460,6 +461,10 @@ export default function App() {
     [authedFetch]
   );
   const vaultCacheKey = String(profile?.id || session?.email || '').trim();
+  useEffect(() => {
+    if (phase !== 'app' || !vaultInitialDecryptDone || vaultDecryptError || !vaultCacheKey || !session?.symEncKey) return;
+    return watchDailyPasswordSecurity(vaultCacheKey, session.symEncKey, decryptedCiphers);
+  }, [phase, vaultInitialDecryptDone, vaultDecryptError, vaultCacheKey, session?.symEncKey, decryptedCiphers]);
   const backupActions = useBackupActions({
     authedFetch,
     onImported: () => {
@@ -949,7 +954,7 @@ export default function App() {
     setSession(null);
     clearProfileSnapshot();
     clearOfflineUnlockRecord();
-    clearPasswordSecurityCache();
+    forgetPasswordSecurity(vaultCacheKey);
     setProfile(null);
     setUnlockPreparing(false);
     loginScopedBackupRepairAuthRef.current = null;
