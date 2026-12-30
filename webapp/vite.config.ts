@@ -28,7 +28,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(APP_SHELL_CACHE)
       .then(async (cache) => {
-        await cache.addAll(CRITICAL_SHELL_URLS);
+        await cache.addAll(CRITICAL_SHELL_URLS.map(url => new Request(url, { cache: 'reload' })));
         const nonCriticalUrls = PRECACHE_URLS.filter((url) => !CRITICAL_SHELL_URLS.includes(url));
         await Promise.allSettled(nonCriticalUrls.map((url) => cache.add(url)));
       })
@@ -58,20 +58,21 @@ function isCacheableResponse(response) {
   return response && response.ok && !/\\bno-store\\b/i.test(response.headers.get('Cache-Control') || '') && (response.type === 'basic' || response.type === 'default');
 }
 
-async function refreshNavigationCache() {
-  const cache = await caches.open(APP_SHELL_CACHE);
+async function fetchNavigationShell() {
   try {
-    // Revalidate the canonical app shell, never a deep link or a signed URL.
-    const response = await fetch('/');
-    if (isCacheableResponse(response) && /^text\\/html(?:;|$)/i.test(response.headers.get('Content-Type') || '')) {
-      await cache.put('/', response.clone());
-      await cache.put('/index.html', response.clone());
-      await warmStaticDependencies(response.clone(), cache);
-    }
-    return response;
+    // A navigation must see the current release. Never forward a private deep link.
+    const response = await fetch('/', { cache: 'no-cache', signal: AbortSignal.timeout(4000) });
+    return response.status >= 500 ? null : response;
   } catch {
     return null;
   }
+}
+
+async function refreshNavigationCache(response) {
+  if (!isCacheableResponse(response) || !/^text\\/html(?:;|$)/i.test(response.headers.get('Content-Type') || '')) return;
+  const cache = await caches.open(APP_SHELL_CACHE);
+  await Promise.all([cache.put('/', response.clone()), cache.put('/index.html', response.clone())]);
+  await warmStaticDependencies(response, cache);
 }
 
 async function warmStaticDependencies(response, shellCache) {
@@ -187,10 +188,13 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (request.mode === 'navigate') {
-    event.respondWith(appShellNavigation());
-    if (navigator.onLine !== false) {
-      event.waitUntil(refreshNavigationCache());
+    if (navigator.onLine === false) {
+      event.respondWith(appShellNavigation());
+      return;
     }
+    const fresh = fetchNavigationShell();
+    event.waitUntil(fresh.then(response => refreshNavigationCache(response?.clone())).catch(() => {}));
+    event.respondWith(fresh.then(response => response || appShellNavigation()));
     return;
   }
 

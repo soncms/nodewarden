@@ -84,18 +84,32 @@ test('generated service worker keeps API aliases out of shell and runtime caches
   }
 });
 
-test('shell refresh fetches canonical HTML only and does not refetch installed Vite chunks', async () => {
+test('online navigation immediately returns the new shell over a stale cached shell and warms only missing assets', async () => {
   const origin = 'https://vault.test';
   const requests: string[] = [], puts: string[] = [], additions: string[] = [];
   const cache = {put: async (path: string) => { puts.push(path); },
     keys: async () => [], add: async (path: string) => { additions.push(path); },
-    match: async (key: string) => key === '/assets/ready-123.js' ? new Response('installed') : undefined};
+    match: async (key: string) => key === '/' ? new Response('stale shell') : key === '/assets/ready-123.js' ? new Response('installed') : undefined};
+  const listeners = new Map<string, Function>();
   const context = {
-    self:{location:{origin},addEventListener(){}}, URL, Set, caches:{open:async()=>cache},
+    self:{location:{origin},addEventListener(name: string, fn: Function){listeners.set(name,fn);}}, URL, Set, AbortSignal, navigator:{onLine:true}, caches:{open:async()=>cache},
     fetch:async (path: string) => {requests.push(path);return new Response('<script src="/assets/ready-123.js"></script><script src="/assets/new-abc.js"></script>', {headers:{'Content-Type':'text/html; charset=utf-8'}});}
   };
-  await runInNewContext(buildServiceWorkerSource([], 'test')+'\nrefreshNavigationCache()', context);
+  runInNewContext(buildServiceWorkerSource([], 'test'), context);
+  const navigate = async () => {
+    let response!: Promise<Response>, saved!: Promise<void>;
+    listeners.get('fetch')!({ request: {method:'GET', mode:'navigate', url:origin+'/vault', headers:new Headers()},
+      respondWith(value: Promise<Response>) {response=value;}, waitUntil(value: Promise<void>) {saved=value;} });
+    const html = await (await response).text();
+    await saved;
+    return html;
+  };
+  assert.match(await navigate(), /new-abc/);
   assert.deepEqual(requests,['/']); assert.deepEqual(puts,['/','/index.html']); assert.deepEqual(additions,['/assets/new-abc.js']);
+  context.fetch = async () => { throw new Error('offline'); };
+  assert.equal(await navigate(), 'stale shell');
+  context.fetch = async () => new Response('hidden', {status:404});
+  assert.equal(await navigate(), 'hidden');
 });
 
 test('connector caches a static key rather than retaining per-session URL data', async () => {
