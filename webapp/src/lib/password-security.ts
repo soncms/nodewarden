@@ -15,6 +15,7 @@ export interface PasswordBreachResult {
 export interface PasswordSecurityItem {
   cipherId: string;
   exposedCount: number | null;
+  pending: boolean;
   reusedCount: number;
   weak: boolean;
 }
@@ -136,7 +137,7 @@ export function isWeakPassword(password: string, username: string = ''): boolean
   return password.length < 14 && classes < 3;
 }
 
-function isEligibleCipher(cipher: Cipher): boolean {
+export function isEligibleCipher(cipher: Cipher): boolean {
   return Number(cipher.type) === 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword;
 }
 
@@ -166,6 +167,12 @@ export async function inspectVaultPasswordSecurity(
   onProgress?: (checked: number, total: number) => void,
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal,
+  options?: {
+    tag: (hash: string) => Promise<string>;
+    counts: ReadonlyMap<string, number | null>;
+    lookup: (hash: string, tag: string) => Promise<number | null>;
+    onPartial: (report: PasswordSecurityReport) => void;
+  },
 ): Promise<PasswordSecurityReport> {
   throwIfAborted(signal);
   const eligible = ciphers.filter(isEligibleCipher);
@@ -194,43 +201,63 @@ export async function inspectVaultPasswordSecurity(
     candidatesByHash.set(candidate.hash, group);
   }
 
-  const exposureByHash = new Map<string, PasswordBreachResult>();
+  const exposureByHash = new Map<string, number | null>();
   let checked = 0;
-  await mapWithConcurrency([...candidatesByHash.keys()], MAX_CONCURRENT_BREACH_CHECKS, async (hash) => {
+  function buildReport(): PasswordSecurityReport {
+    const items: PasswordSecurityItem[] = [];
+    let exposedCount = 0, reusedCount = 0, weakCount = 0, unavailableCount = 0;
+    for (const { cipherId, hash, weak } of candidates) {
+      const count = exposureByHash.get(hash);
+      const reused = candidatesByHash.get(hash)!.length;
+      if (count === null) unavailableCount++;
+      if (count) exposedCount++;
+      if (reused > 1) reusedCount++;
+      if (weak) weakCount++;
+      if (count === null || count || reused > 1 || weak) {
+        items.push({ cipherId, exposedCount: count ?? null, pending: count === undefined, reusedCount: reused, weak });
+      }
+    }
+    items.sort((a, b) => ((b.exposedCount || 0) - (a.exposedCount || 0)) || (b.reusedCount - a.reusedCount)
+      || Number(b.weak) - Number(a.weak) || a.cipherId.localeCompare(b.cipherId));
+    return { eligibleCount: candidates.length, checkedCount: checked, exposedCount, reusedCount, weakCount, unavailableCount, items };
+  }
+
+  // Reconcile all cached results before publishing so an edit doesn't briefly
+  // hide unrelated exposures or show the old password's result on the new one.
+  const hashes = [...candidatesByHash.keys()];
+  const tags = new Map<string, string>();
+  if (options) {
+    await mapWithConcurrency(hashes, MAX_CONCURRENT_LOCAL_HASHES, async hash => {
+      const tag = await options.tag(hash);
+      tags.set(hash, tag);
+      const cached = options.counts.get(tag);
+      if (cached !== undefined) {
+        exposureByHash.set(hash, cached);
+        checked += candidatesByHash.get(hash)!.length;
+      }
+    }, signal);
     throwIfAborted(signal);
-    let result: PasswordBreachResult;
+    if (checked < candidates.length) options.onPartial(buildReport());
+  }
+  let lastUpdate = Date.now();
+  const missing = hashes.filter(hash => !exposureByHash.has(hash));
+  await mapWithConcurrency(missing, MAX_CONCURRENT_BREACH_CHECKS, async (hash) => {
+    let count: number | null;
     try {
-      result = { count: await checkPasswordHashLeaked(hash, fetchImpl, signal), available: true };
+      count = await (options ? options.lookup(hash, tags.get(hash)!) : checkPasswordHashLeaked(hash, fetchImpl, signal));
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) throw error;
-      result = { count: null, available: false };
+      count = null;
     }
-    exposureByHash.set(hash, result);
-    checked += candidatesByHash.get(hash)?.length || 0;
-    onProgress?.(Math.min(checked, candidates.length), candidates.length);
-    return result;
+    throwIfAborted(signal);
+    exposureByHash.set(hash, count);
+    checked += candidatesByHash.get(hash)!.length;
+    onProgress?.(checked, candidates.length);
+    if (options && checked < candidates.length && Date.now() - lastUpdate >= 250) {
+      lastUpdate = Date.now();
+      options.onPartial(buildReport());
+    }
   }, signal);
-
   throwIfAborted(signal);
-
-  const items = candidates.map((candidate) => {
-    const exposure = exposureByHash.get(candidate.hash) || { count: null, available: false };
-    return {
-      cipherId: candidate.cipherId,
-      exposedCount: exposure.count,
-      reusedCount: candidatesByHash.get(candidate.hash)?.length || 1,
-      weak: candidate.weak,
-    };
-  }).filter((item) => item.exposedCount === null || (item.exposedCount || 0) > 0 || item.reusedCount > 1 || item.weak)
-    .sort((a, b) => (Number(b.exposedCount || 0) - Number(a.exposedCount || 0)) || (b.reusedCount - a.reusedCount) || Number(b.weak) - Number(a.weak) || a.cipherId.localeCompare(b.cipherId));
-
-  return {
-    eligibleCount: candidates.length,
-    checkedCount: checked,
-    exposedCount: candidates.filter((candidate) => (exposureByHash.get(candidate.hash)?.count || 0) > 0).length,
-    reusedCount: candidates.filter((candidate) => (candidatesByHash.get(candidate.hash)?.length || 0) > 1).length,
-    weakCount: candidates.filter((candidate) => candidate.weak).length,
-    unavailableCount: candidates.filter((candidate) => exposureByHash.get(candidate.hash)?.count === null).length,
-    items,
-  };
+  return buildReport();
 }

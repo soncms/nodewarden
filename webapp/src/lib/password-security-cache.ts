@@ -1,78 +1,107 @@
-import { inspectVaultPasswordSecurity, type PasswordSecurityReport } from '@/lib/password-security';
+import { checkPasswordHashLeaked, inspectVaultPasswordSecurity, isEligibleCipher, type PasswordSecurityReport } from '@/lib/password-security';
 import type { Cipher } from '@/lib/types';
 
+export type PasswordSecurityFilter = 'exposed' | 'reused' | 'weak' | 'all';
 export interface PasswordSecurityState {
-  fingerprint: string;
   report: PasswordSecurityReport | null;
   scannedAt: number | null;
   scanning: boolean;
-  progress: { checked: number; total: number };
+  total: number;
   scanError: boolean;
+  filter: PasswordSecurityFilter;
 }
 
-type InternalPasswordSecurityState = PasswordSecurityState & { controller: AbortController | null };
-
-let state: InternalPasswordSecurityState | null = null;
+const initial: PasswordSecurityState = {
+  report: null, scannedAt: null, scanning: false, total: 0, scanError: false, filter: 'all',
+};
 const listeners = new Set<() => void>();
+let state = initial;
+let owner = '';
+let scan: ReturnType<typeof createScan> | undefined;
+let run: AbortController | undefined;
+let lastInput = new WeakSet<Cipher[]>();
 
-function notify(): void {
-  listeners.forEach((listener) => listener());
+function publish(patch: Partial<PasswordSecurityState>) {
+  state = { ...state, ...patch };
+  listeners.forEach(listener => listener());
 }
 
-function createState(fingerprint: string): InternalPasswordSecurityState {
-  return { fingerprint, report: null, scannedAt: null, scanning: false, progress: { checked: 0, total: 0 }, scanError: false, controller: null };
-}
-
-function ensurePasswordSecurityState(fingerprint: string): InternalPasswordSecurityState {
-  if (state?.fingerprint !== fingerprint) {
-    state?.controller?.abort();
-    state = createState(fingerprint);
+// Cache only session-keyed tags and counts. No passwords or reusable SHA-1
+// digests are kept in the report, browser storage or the lookup cache.
+function createScan() {
+  const controller = new AbortController();
+  const key = crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const counts = new Map<string, number | null>();
+  const pending = new Map<string, Promise<number | null>>();
+  async function tag(hash: string) {
+    const bytes = await crypto.subtle.sign('HMAC', await key, new TextEncoder().encode(hash));
+    return String.fromCharCode(...new Uint8Array(bytes));
   }
-  return state;
+  async function lookup(hash: string, id: string) {
+    if (counts.has(id)) return counts.get(id)!;
+    const active = pending.get(id);
+    if (active) return active;
+    const request = checkPasswordHashLeaked(hash, fetch, controller.signal).catch(() => null);
+    pending.set(id, request);
+    const count = await request;
+    pending.delete(id);
+    counts.set(id, count);
+    return count;
+  }
+  return { controller, tag, counts, lookup };
 }
 
-export function getPasswordSecurityState(fingerprint: string): PasswordSecurityState {
-  return ensurePasswordSecurityState(fingerprint);
+export function getPasswordSecurityState(account: string) {
+  return owner === account ? state : initial;
 }
 
-export function readPasswordSecurityState(fingerprint: string): PasswordSecurityState | null {
-  return state?.fingerprint === fingerprint ? state : null;
-}
-
-export function subscribePasswordSecurityState(listener: () => void): () => void {
+export function subscribePasswordSecurityState(listener: () => void) {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
 
-export function startPasswordSecurityScan(fingerprint: string, ciphers: Cipher[]): void {
-  const current = ensurePasswordSecurityState(fingerprint);
-  current.controller?.abort();
-  const controller = new AbortController();
-  const total = ciphers.filter((cipher) => Number(cipher.type) === 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword).length;
-  state = { ...current, report: null, scannedAt: null, scanning: true, progress: { checked: 0, total }, scanError: false, controller };
-  notify();
+export function setSecurityFilter(filter: PasswordSecurityFilter) {
+  publish({ filter });
+}
 
-  void (async () => {
-    try {
-      const report = await inspectVaultPasswordSecurity(ciphers, (checked, total) => {
-        if (controller.signal.aborted || state?.controller !== controller) return;
-        state = { ...state, progress: { checked, total } };
-        notify();
-      }, fetch, controller.signal);
-      if (controller.signal.aborted || state?.controller !== controller) return;
-      state = { ...state, report, scannedAt: Date.now() };
-    } catch (error) {
-      if (controller.signal.aborted || (error as { name?: string } | null)?.name === 'AbortError') return;
-      if (state?.controller === controller) state = { ...state, scanError: true };
-    } finally {
-      if (state?.controller === controller) state = { ...state, controller: null, scanning: false };
-      notify();
-    }
-  })();
+export function syncPasswordSecurity(account: string, ciphers: Cipher[], manual = false) {
+  if (owner !== account) {
+    clearPasswordSecurityCache();
+    owner = account;
+  }
+  if (manual) {
+    scan?.controller.abort();
+    scan = createScan();
+  } else if (!scan || lastInput.has(ciphers)) return;
+
+  const current = scan;
+  run?.abort();
+  const controller = new AbortController();
+  run = controller;
+  lastInput = new WeakSet([ciphers]);
+  publish({ scanning: true, total: ciphers.filter(isEligibleCipher).length, scanError: false,
+    ...(manual ? { report: null, scannedAt: null } : {}),
+  });
+  void inspectVaultPasswordSecurity(ciphers, undefined, fetch, controller.signal, {
+    tag: current.tag,
+    counts: current.counts,
+    lookup: current.lookup,
+    onPartial(report) {
+      if (run === controller) publish({ report });
+    },
+  }).then(report => {
+    if (run !== controller) return;
+    publish({ report, scannedAt: manual || !state.scannedAt ? Date.now() : state.scannedAt, scanning: false });
+  }).catch(() => {
+    if (run === controller) publish({ scanError: true, scanning: false });
+  });
 }
 
 export function clearPasswordSecurityCache(): void {
-  state?.controller?.abort();
-  state = null;
-  notify();
+  run?.abort();
+  scan?.controller.abort();
+  run = scan = undefined;
+  owner = '';
+  lastInput = new WeakSet();
+  publish(initial);
 }

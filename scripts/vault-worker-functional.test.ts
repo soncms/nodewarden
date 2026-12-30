@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { createCipheriv, createHmac } from 'node:crypto';
 import { decryptSendsInWorker } from '../webapp/src/lib/vault-worker';
 import { decryptBw, decryptBwFileData } from '../webapp/src/lib/crypto';
-import { inspectVaultPasswordSecurity } from '../webapp/src/lib/password-security';
+import { inspectVaultPasswordSecurity, sha1Password } from '../webapp/src/lib/password-security';
+import { clearPasswordSecurityCache, getPasswordSecurityState, setSecurityFilter, subscribePasswordSecurityState, syncPasswordSecurity } from '../webapp/src/lib/password-security-cache';
 import { defaultGeneratorSettings, generatePassword } from '../webapp/src/lib/password-generator';
 import { generateSshKey } from '../webapp/src/lib/ssh-key-generator';
 import { computeSshFingerprint } from '../webapp/src/lib/ssh';
@@ -79,6 +80,104 @@ test('health scan: one local digest per unique password, per-item rules and prog
   assert.equal(report.weakCount, 1);
   assert.equal(progress.at(-1), 80);
   assert.ok(report.items.every(i => i.reusedCount === 40));
+});
+
+function waitForHealthReport() {
+  return new Promise<void>(resolve => {
+    const unsubscribe = subscribePasswordSecurityState(() => {
+      if (getPasswordSecurityState('account').scanning) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
+const login = (id: string, decPassword: string): Cipher => ({ id, type: 1, login: { decPassword } });
+
+test('health report survives navigation and only requests new passwords, including reuse changes', { timeout: 3000 }, async t => {
+  t.after(clearPasswordSecurityCache);
+  const exposed = await sha1Password('example-long-password');
+  const requests = t.mock.method(globalThis, 'fetch', async () => new Response(`${exposed.slice(5)}:11`));
+  const original = [login('a', 'pw'), login('b', 'pw'), login('c', 'example-long-password')];
+  syncPasswordSecurity('account', original);
+  assert.equal(getPasswordSecurityState('account').report, null);
+  syncPasswordSecurity('account', original, true);
+  await waitForHealthReport();
+  assert.equal(requests.mock.callCount(), 2);
+  setSecurityFilter('weak');
+  syncPasswordSecurity('account', original.map(c => ({ ...c, revisionDate: 'changed' })));
+  await waitForHealthReport();
+  assert.equal(requests.mock.callCount(), 2);
+  assert.equal(getPasswordSecurityState('account').report?.reusedCount, 2);
+  const changed = [login('a', 'Totally-New!Key99'), original[1], original[2]];
+  syncPasswordSecurity('account', changed);
+  await waitForHealthReport();
+  const result = getPasswordSecurityState('account');
+  assert.equal(result.filter, 'weak');
+  assert.equal(result.report?.reusedCount, 0);
+  assert.equal(result.report?.weakCount, 1);
+  assert.equal(result.report?.exposedCount, 1);
+  assert.equal(requests.mock.callCount(), 3);
+  syncPasswordSecurity('account', changed, true);
+  await waitForHealthReport();
+  assert.equal(requests.mock.callCount(), 6);
+  syncPasswordSecurity('other', changed);
+  assert.equal(getPasswordSecurityState('other').report, null);
+  assert.equal(getPasswordSecurityState('account').report, null);
+});
+
+test('editing during a scan shares pending requests and an unavailable lookup never clears the warning', { timeout: 3000 }, async t => {
+  t.after(clearPasswordSecurityCache);
+  const first = await sha1Password('weak');
+  const stable = await sha1Password('unchanged-here!');
+  const started = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<Response>();
+  const old = Promise.withResolvers<Response>();
+  let calls = 0;
+  const requests = t.mock.method(globalThis, 'fetch', async url => {
+    if (++calls === 2) started.resolve();
+    if (String(url).endsWith(first.slice(0, 5))) return old.promise;
+    if (String(url).endsWith(stable.slice(0, 5))) return waiting.promise;
+    return new Response('', { status: 503 });
+  });
+  const other = login('b', 'unchanged-here!');
+  syncPasswordSecurity('account', [login('a', 'weak'), other], true);
+  await started.promise;
+  const finished = waitForHealthReport();
+  syncPasswordSecurity('account', [login('a', 'Changed!2026-strong'), other]);
+  waiting.resolve(new Response(''));
+  await finished;
+  old.resolve(new Response(`${first.slice(5)}:88`));
+  await new Promise(resolve => setImmediate(resolve));
+  const report = getPasswordSecurityState('account').report!;
+  assert.equal(requests.mock.callCount(), 3);
+  assert.equal(report.exposedCount, 0);
+  assert.equal(report.unavailableCount, 1);
+  assert.deepEqual(report.items.map(item => item.cipherId), ['a']);
+  assert.equal(report.items[0].pending, false);
+});
+
+test('weak logins are actionable before remote checks finish and locking cancels outstanding checks', { timeout: 3000 }, async t => {
+  t.after(clearPasswordSecurityCache);
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  let signal: AbortSignal | undefined;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    signal = init.signal;
+    started();
+    return new Promise<Response>((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason)));
+  });
+  syncPasswordSecurity('account', [login('a', 'short')], true);
+  await ready;
+  const partial = getPasswordSecurityState('account');
+  assert.equal(partial.scanning, true);
+  assert.equal(partial.report?.items[0].pending, true);
+  assert.equal(partial.report?.weakCount, 1);
+  assert.equal(partial.report?.unavailableCount, 0);
+  clearPasswordSecurityCache();
+  assert.equal(signal?.aborted, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(getPasswordSecurityState('account').report, null);
 });
 
 test('password fallback continues excluding ambiguous characters with every class disabled', t => {

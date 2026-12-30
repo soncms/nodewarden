@@ -220,7 +220,15 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
             </div>
           )}
           <Suspense fallback={<RouteContentFallback />}>
-            <PasswordSecurityPage ciphers={props.decryptedCiphers} loading={props.ciphersLoading} />
+            <PasswordSecurityPage
+              key={props.profile?.id || props.session?.email}
+              account={props.profile?.id || props.session?.email || ''}
+              email={props.profile?.email || props.session?.email || ''}
+              ciphers={props.decryptedCiphers}
+              loading={props.ciphersLoading}
+              onUpdate={props.onUpdateVaultItem}
+              onVerify={props.onVerifyMasterPassword}
+            />
           </Suspense>
         </div>
       </Route>
